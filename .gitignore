@@ -1,0 +1,39 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets (NEVER commit API keys)
+.env
+.env.*
+*.key
+*.pem
+
+# Local/downloaded market data and caches (commit only small permitted/synthetic samples in data/sample/)
+data/raw/
+data/processed/
+data/cache/
+*.parquet
+*.h5
+*.sqlite
+*.db
+
+# Generated reports and notebooks checkpoints
+outputs/
+.ipynb_checkpoints/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
