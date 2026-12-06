@@ -18,7 +18,8 @@ A clean, readable Python proof of concept that screens same-sector U.S. stock pa
 4. [Measured Results (Synthetic Lab & Real U.S. Stocks)](#4-measured-results-synthetic-lab--real-us-stocks)
 5. [The Model & Code Walkthrough](#5-the-model--code-walkthrough)
 6. [Quickstart](#6-quickstart)
-7. [Honest Limitations & Future v2 Ideas](#7-honest-limitations--future-v2-ideas)
+7. [Honest Limitations](#7-honest-limitations)
+8. [Change History](#8-change-history)
 
 ---
 
@@ -205,6 +206,7 @@ Equity_Pairs_Trading_Project/
 ├── data/sample/
 │   └── synthetic_daily_bars.csv  # Small offline demo dataset (no API key needed)
 ├── pyproject.toml      # Dependencies, pytest, and ruff configuration
+├── CHANGELOG.md        # Human-readable history of every update and bug fix
 ├── LICENSE             # MIT License
 └── README.md
 ```
@@ -254,15 +256,17 @@ streamlit run app.py
 
 ---
 
-## 7. Honest Limitations & Future v2 Ideas
+## 7. Honest Limitations
 
-### Disclosed Limitations (v1)
 - **Survivorship Bias (Yahoo Finance):** The 12-stock list uses today's surviving large-cap companies rather than point-in-time historical constituents (failed/delisted companies are not included).
 - **Flat Short-Borrow Fee:** Assumes a flat `50 bps/year` general collateral borrow fee rather than historical broker locate data.
 - **Single Static Split:** Fits parameters once on the training years rather than updating them periodically.
 
-### Planned v2 Extensions
-- **Rolling Walk-Forward Engine:** Re-screen and re-estimate $(\alpha, \beta)$ every quarter (`63` trading days) using a rolling `252`-day formation window.
-- **Multiple-Testing Control:** Add Benjamini–Hochberg False Discovery Rate (FDR) adjustment when scaling to `100+` pairs.
-- **Portfolio Risk Caps:** Combine overlapping pairs with gross exposure, single-ticker, sector, and ADV liquidity caps.
-- **Distance-Method Baseline:** Benchmark Engle–Granger against the classic Gatev, Goetzmann, & Rouwenhorst (2006) normalized-price distance method.
+---
+
+## 8. Change History
+
+All notable changes, bug fixes, and updates to this repository are tracked in two places:
+
+- **[CHANGELOG.md](CHANGELOG.md)** — Human-readable summary of every update, why it was made, and what changed.
+- **[GitHub Commit History](https://github.com/ragzey/Equity_Pairs_Trading_Project/commits/main)** — Full line-by-line record of every commit pushed to `main`.
