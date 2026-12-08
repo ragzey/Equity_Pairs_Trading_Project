@@ -15,6 +15,7 @@ dependencies = [
     "scipy>=1.11,<2.0",
     "statsmodels>=0.14,<1.0",
     "plotly>=5.18,<7.0",
+    "requests>=2.31,<3.0",
 ]
 
 [project.optional-dependencies]

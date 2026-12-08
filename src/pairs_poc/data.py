@@ -7,20 +7,55 @@ Why Adjusted Close?
 
 from __future__ import annotations
 
+from datetime import timedelta
 from itertools import combinations
 from pathlib import Path
 
 import pandas as pd
 
-# 12 liquid, well-known U.S. stocks across 3 sectors -> 3 * C(4, 2) = 18 same-sector pairs.
+# 24 liquid, well-known U.S. stocks across 3 industries -> 3 * C(8, 2) = 84 same-sector pairs.
 # Note: These are surviving large-cap stocks (subject to survivorship bias on historical data).
 SECTORS: dict[str, list[str]] = {
-    "Banks": ["JPM", "BAC", "WFC", "GS"],
-    "Energy": ["XOM", "CVX", "COP", "SLB"],
-    "Consumer Staples": ["KO", "PEP", "PG", "CL"],
+    "Banks": ["JPM", "BAC", "WFC", "GS", "MS", "C", "USB", "PNC"],
+    "Energy": ["XOM", "CVX", "COP", "SLB", "EOG", "MPC", "VLO", "PSX"],
+    "Consumer Staples": ["KO", "PEP", "PG", "CL", "WMT", "COST", "KMB", "MDLZ"],
+}
+
+SUB_INDUSTRIES: dict[str, str] = {
+    # Banks
+    "JPM": "Diversified Money-Center Banks",
+    "BAC": "Diversified Money-Center Banks",
+    "WFC": "Diversified Money-Center Banks",
+    "C": "Diversified Money-Center Banks",
+    "GS": "Investment Banking & Capital Markets",
+    "MS": "Investment Banking & Capital Markets",
+    "USB": "Super-Regional Banks",
+    "PNC": "Super-Regional Banks",
+    # Energy
+    "XOM": "Integrated Oil & Gas Supermajors",
+    "CVX": "Integrated Oil & Gas Supermajors",
+    "COP": "Upstream Exploration & Production",
+    "EOG": "Upstream Exploration & Production",
+    "MPC": "Oil Refining & Marketing",
+    "VLO": "Oil Refining & Marketing",
+    "PSX": "Oil Refining & Marketing",
+    "SLB": "Oilfield Equipment & Services",
+    # Consumer Staples
+    "KO": "Soft Drinks & Beverages",
+    "PEP": "Beverages & Packaged Snacks",
+    "MDLZ": "Beverages & Packaged Snacks",
+    "PG": "Household & Personal Products",
+    "CL": "Household & Personal Products",
+    "KMB": "Household & Personal Products",
+    "WMT": "Staples & Warehouse Retail",
+    "COST": "Staples & Warehouse Retail",
 }
 
 ALL_TICKERS: list[str] = [t for tickers in SECTORS.values() for t in tickers]
+
+TICKER_TO_SECTOR: dict[str, str] = {
+    ticker: sector for sector, tickers in SECTORS.items() for ticker in tickers
+}
 
 
 def get_candidate_pairs(available_tickers: list[str] | pd.Index) -> list[tuple[str, str, str]]:
@@ -55,47 +90,73 @@ def load_synthetic_prices(
 
 def load_yahoo_prices(
     tickers: list[str] | None = None,
-    start: str = "2018-01-01",
-    end: str = "2024-12-31",
-    cache_path: str | Path | None = "data/raw/yahoo_adj_close.csv",
+    start: str = "2020-01-01",
+    end: str = "2025-12-31",
+    cache_path: str | Path | None = "data/raw/yahoo_adj_close_2020_2025.csv",
 ) -> pd.DataFrame:
     """Download daily Adjusted Close prices from Yahoo Finance with optional local CSV cache.
 
     Cached files live in `data/raw/` (gitignored) so raw Yahoo data is never committed to Git.
+    Automatically merges any newly requested tickers into the local cache if missing.
     """
-    symbols = tickers or ALL_TICKERS
+    symbols = [s.strip().upper() for s in (tickers or ALL_TICKERS)]
     cache = Path(cache_path) if cache_path is not None else None
+    cached: pd.DataFrame | None = None
+
+    start_ts = pd.Timestamp(start)
+    end_ts = pd.Timestamp(end)
 
     if cache is not None and cache.exists():
-        cached = pd.read_csv(cache, index_col=0, parse_dates=True)
-        if set(symbols).issubset(cached.columns):
+        cached = pd.read_csv(cache, index_col=0, parse_dates=True).sort_index()
+        cached.index = pd.to_datetime(cached.index).tz_localize(None)
+        missing = [s for s in symbols if s not in cached.columns]
+        # Verify cached dates actually span the requested [start, end] window (with a 7-day
+        # buffer for weekends/holidays around Jan 1 and Dec 31).
+        covers_dates = (
+            not cached.empty
+            and cached.index.min() <= start_ts + pd.Timedelta(days=7)
+            and cached.index.max() >= end_ts - pd.Timedelta(days=7)
+        )
+        if not missing and covers_dates:
             return cached.loc[start:end, symbols].dropna(how="all")
+        to_download = missing if covers_dates else symbols
+    else:
+        to_download = symbols
 
     import yfinance as yf  # Imported lazily so offline runs never require yfinance.
 
+    # yfinance `end` is exclusive; add 1 day so `end` (e.g. 2025-12-31) is included.
+    yf_end = (pd.Timestamp(end).date() + timedelta(days=1)).strftime("%Y-%m-%d")
     raw = yf.download(
-        tickers=symbols,
+        tickers=to_download,
         start=start,
-        end=end,
+        end=yf_end,
         auto_adjust=False,
         progress=False,
     )
     if raw.empty:
         raise ValueError("Yahoo Finance returned no data. Check internet connection or dates.")
 
-    # Extract the 'Adj Close' slice cleanly for both multi- and single-ticker downloads.
     adj_close = raw["Adj Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Adj Close"]]
     if isinstance(adj_close, pd.Series):
-        adj_close = adj_close.to_frame(name=symbols[0])
+        adj_close = adj_close.to_frame(name=to_download[0])
+    elif len(to_download) == 1 and list(adj_close.columns) == ["Adj Close"]:
+        adj_close = adj_close.rename(columns={"Adj Close": to_download[0]})
 
     adj_close.index = pd.to_datetime(adj_close.index).tz_localize(None)
     adj_close = adj_close.sort_index().dropna(axis=1, how="all")
 
+    if cached is not None:
+        merged = cached.join(adj_close, how="outer").sort_index()
+    else:
+        merged = adj_close
+
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
-        adj_close.to_csv(cache)
+        merged.to_csv(cache)
 
-    return adj_close
+    valid_cols = [s for s in symbols if s in merged.columns]
+    return merged.loc[start:end, valid_cols].dropna(how="all")
 
 
 def split_train_test(

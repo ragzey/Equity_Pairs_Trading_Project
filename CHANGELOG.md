@@ -5,6 +5,28 @@ For full line-by-line diffs, see the [GitHub Commit History](https://github.com/
 
 ---
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Two Research Agents (`src/pairs_poc/agents.py`):**
+  - **Agent 1 — Pair Discovery Agent (`discover_candidate_pairs`):** Suggests economically linked same-industry pairs across Banks, Energy, and Consumer Staples with plain-English theses for the user to select and test (sector-diverse top picks, zero API key required, plus optional Gemini/OpenAI Live LLM toggle).
+  - **Agent 2 — Outlier Risk Agent (`assess_outlier_risks`):** Audits any selected pair strictly on training data (zero test-period peek) for **Hedge Ratio Drift**, **Recent Regime Decay**, **4σ+ Tail/Shock Jumps**, **Stretched Entry Starts**, and **Business-Model Asymmetry** (`LOW / MEDIUM / HIGH` risk score 0–100).
+- **Agent & Regression Tests (`tests/test_agents.py`, `tests/test_poc.py`):** Added tests verifying 3-industry bounds, shock/drift detection, zero future leakage, `NaN`-safe half-life estimation, and compounded dollar-P&L reconciliation (9 total tests passing).
+
+### Fixed
+- **Trade Log Dollar Reconciliation (`backtest.py`, `app.py`):** Recorded exact compounded `equity_change` per trade so individual trade dollar profits in `See Every Trade` sum identically to `Ending Balance - Starting Cash`.
+- **Half-Life `NaN` Alignment (`screener.py`):** Aligned lagged spread and daily spread diff together before `.dropna()` so internal `NaN` gaps never cause length-mismatch errors in `np.polyfit`, and preserved full float precision on `alpha`/`beta` internally.
+- **Yahoo Cache Date-Range Guard (`data.py`):** Verified local CSV cache spans the requested `[start, end]` dates (not just column names) before short-circuiting downloads.
+- **Streamlit Button-Dropdown Sync & Chart Markers (`app.py`):** Bound pair buttons and `st.selectbox` via `on_click` callback state sync (preventing stale index/double-click glitches), separated green Buy vs. red Short triangle markers, and added a clear fallback banner if Live LLM mode is chosen without a valid API key.
+
+### Changed
+- **Updated Real-Market Window & Universe (`data.py`, `run_demo.py`, `app.py`):**
+  - Shifted default Yahoo Finance window to **`2020–2024` Training (5 years) → `2025` Unseen Test (1 year)**.
+  - Expanded the same 3 industries (Banks, Energy, Consumer Staples) from 12 → **24 large-cap stocks** (84 candidate pairs) with sub-industry metadata.
+  - Integrated an automatic **Out-of-Sample PnL Leaderboard** (ranking passing or all industry pairs from highest to lowest Net PnL), configurable **Max Trade Length (Days)** (`5–90d`) and **Backtest Test Length** (`3m / 6m / 1yr`), interactive **Pair Discovery cards**, the **Outlier Risk Card**, and a dynamic **Model Assumptions & Explanations** section into the Streamlit GUI (`app.py`).
+
+---
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed

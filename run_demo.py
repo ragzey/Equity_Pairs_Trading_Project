@@ -1,8 +1,8 @@
-"""Step 4: One-command Proof-of-Concept runner and Plotly chart builders.
+"""Step 4: One-command Proof-of-Concept runner with Pair Discovery & Outlier Risk Agents.
 
 Usage:
-    python run_demo.py --source synthetic
     python run_demo.py --source yahoo
+    python run_demo.py --source synthetic
 """
 
 from __future__ import annotations
@@ -15,7 +15,9 @@ from plotly.subplots import make_subplots
 
 from pairs_poc import (
     BacktestConfig,
+    assess_outlier_risks,
     backtest_pair,
+    discover_candidate_pairs,
     load_synthetic_prices,
     load_yahoo_prices,
     screen_pairs,
@@ -50,7 +52,6 @@ def plot_pair_signals(result: dict[str, object], config: BacktestConfig) -> go.F
         col=1,
     )
 
-    # Threshold guide lines
     for level, color, dash in (
         (config.entry_z, "red", "dash"),
         (-config.entry_z, "green", "dash"),
@@ -61,7 +62,6 @@ def plot_pair_signals(result: dict[str, object], config: BacktestConfig) -> go.F
     ):
         fig.add_hline(y=level, line_color=color, line_dash=dash, line_width=1, row=2, col=1)
 
-    # Mark entry and exit signals directly on the Z-score line
     long_entries = daily.loc[daily["signal_event"] == "ENTER_LONG"]
     short_entries = daily.loc[daily["signal_event"] == "ENTER_SHORT"]
     exits = daily.loc[daily["signal_event"].str.startswith("EXIT_")]
@@ -156,10 +156,16 @@ def plot_equity_and_drawdown(result: dict[str, object]) -> go.Figure:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Equity Pairs Trading PoC demo.")
-    parser.add_argument("--source", choices=("synthetic", "yahoo"), default="synthetic")
+    parser.add_argument("--source", choices=("synthetic", "yahoo"), default="yahoo")
     parser.add_argument("--split-date", default=None, help="Optional YYYY-MM-DD train cutoff.")
     parser.add_argument("--one-way-bps", type=float, default=5.0)
     parser.add_argument("--borrow-bps", type=float, default=50.0)
+    parser.add_argument(
+        "--max-holding-days",
+        type=int,
+        default=30,
+        help="Maximum trading days a single trade can stay open before exiting (default: 30).",
+    )
     args = parser.parse_args(argv)
 
     if args.source == "synthetic":
@@ -167,44 +173,74 @@ def main(argv: list[str] | None = None) -> int:
         train, test = split_train_test(prices, split_date=args.split_date, train_ratio=0.60)
         print("Source: Synthetic Demo Dataset (bundled in data/sample/)")
     else:
-        prices = load_yahoo_prices()
-        split_dt = args.split_date or "2021-12-31"
+        prices = load_yahoo_prices(start="2020-01-01", end="2025-12-31")
+        split_dt = args.split_date or "2024-12-31"
         train, test = split_train_test(prices, split_date=split_dt)
-        print("Source: Yahoo Finance (surviving large-cap stocks -> subject to survivorship bias)")
+        print("Source: Yahoo Finance 2020-2025 (surviving large-cap stocks -> survivorship bias)")
 
     print(f"Train : {train.index.min().date()} -> {train.index.max().date()} ({len(train)} days)")
     print(f"Test  : {test.index.min().date()} -> {test.index.max().date()} ({len(test)} days)\n")
 
+    # Agent 1: Pair Discovery suggestions strictly on training data
+    suggestions = discover_candidate_pairs(train, max_suggestions=5)
+    print("=== AGENT 1: PAIR DISCOVERY SUGGESTIONS (TRAIN DATA ONLY) ===")
+    for s in suggestions:
+        tag = "PASS" if s.preview_passed else "WATCH"
+        print(
+            f"  [{tag}] {s.pair:7s} ({s.sector} | {s.sub_industry}) "
+            f"p={s.preview_pvalue:.4f}, beta={s.preview_beta:.2f} — {s.thesis}"
+        )
+
     screened = screen_pairs(train)
     cols = ["pair", "sector", "return_corr", "hedge_ratio", "eg_pvalue", "half_life_days", "reason"]
-    print("=== STEP 1: TRAINING-PERIOD PAIR SCREEN ===")
-    print(screened[cols].to_string(index=False))
+    n_pass = int(screened["passed"].sum())
+    print(f"\n=== STEP 1: TOP 10 SCREENED PAIRS ({n_pass}/{len(screened)} PASSED) ===")
+    display_screen = screened[cols].head(10).assign(hedge_ratio=lambda d: d["hedge_ratio"].round(4))
+    print(display_screen.to_string(index=False))
 
-    cfg = BacktestConfig(one_way_fee_bps=args.one_way_bps, annual_borrow_bps=args.borrow_bps)
+    cfg = BacktestConfig(
+        max_holding_days=args.max_holding_days,
+        one_way_fee_bps=args.one_way_bps,
+        annual_borrow_bps=args.borrow_bps,
+    )
     passing = screened.loc[screened["passed"]]
 
     if passing.empty:
         print("\nNo pairs passed the training-period cointegration filter.")
         return 0
 
-    print("\n=== STEP 2: OUT-OF-SAMPLE BACKTEST (PASSING PAIRS) ===")
+    print("\n=== STEP 2: OUT-OF-SAMPLE BACKTEST RANKED BY NET PnL + OUTLIER RISK ===")
     out_dir = Path("outputs")
     out_dir.mkdir(exist_ok=True)
 
-    for idx, (_, row) in enumerate(passing.iterrows()):
+    evaluated: list[tuple[float, object, dict[str, object]]] = []
+    for _, row in passing.iterrows():
+        risk = assess_outlier_risks(train, row)
         result = backtest_pair(test, row, cfg)
+        net_ret = float(result["metrics"]["total_net_return"])
+        evaluated.append((net_ret, risk, result))
+
+    evaluated.sort(key=lambda item: item[0], reverse=True)
+
+    for rank_idx, (_, risk, result) in enumerate(evaluated, start=1):
         m = result["metrics"]
         print(
-            f"\nPair {result['pair']} | Gross: {m['total_gross_return']:+.2%} "
-            f"| Net: {m['total_net_return']:+.2%} | Net Sharpe: {m['net_sharpe']:.2f} "
+            f"\n#{rank_idx} {result['pair']:8s} | Net: {m['total_net_return']:+.2%} "
+            f"(Gross: {m['total_gross_return']:+.2%}) | Sharpe: {m['net_sharpe']:.2f} "
             f"| Max DD: {m['max_drawdown']:.2%} | Trades: {m['n_trades']} "
-            f"| Win Rate: {m['win_rate']:.0%}"
+            f"(avg {m['avg_holding_days']:.1f}d) | Win: {m['win_rate']:.0%} "
+            f"| Risk: {risk.overall_level} ({risk.risk_score}/100)"
         )
-        if idx == 0:
+        for flag in risk.flags:
+            if flag.severity in ("HIGH", "MEDIUM"):
+                print(f"    ! [{flag.severity}] {flag.category}: {flag.title}")
+
+        if rank_idx == 1:
             trades = result["trades"]
             if not trades.empty:
-                print("\nTop Pair Trade Log:")
-                print(trades.to_string(index=False))
+                print("\nTop-Ranked Pair Trade Log:")
+                show_t = [c for c in trades.columns if c != "equity_change"]
+                print(trades[show_t].to_string(index=False))
 
             safe_name = str(result["pair"]).replace("/", "_")
             sig_path = out_dir / f"{safe_name}_signals.html"

@@ -111,7 +111,10 @@ def _extract_trade_log(daily: pd.DataFrame) -> pd.DataFrame:
             end_idx = i - 1
             window = daily.iloc[start_idx : end_idx + 1]
             # Include the closing transaction fee charged on day `i` when exiting to flat.
-            net_slice = daily["net_return"].iloc[start_idx : (i + 1 if curr_pos == 0.0 else i)]
+            close_idx = i if curr_pos == 0.0 else end_idx
+            net_slice = daily["net_return"].iloc[start_idx : close_idx + 1]
+            eq_before = float(daily["net_equity"].iloc[start_idx - 1]) if start_idx > 0 else 1.0
+            eq_after = float(daily["net_equity"].iloc[close_idx])
             exit_event = str(daily["signal_event"].iloc[end_idx]) or "EXIT"
             trades.append(
                 {
@@ -123,6 +126,7 @@ def _extract_trade_log(daily: pd.DataFrame) -> pd.DataFrame:
                     "exit_z": round(float(daily["zscore"].iloc[end_idx]), 2),
                     "gross_return": round(float((1.0 + window["gross_return"]).prod() - 1.0), 4),
                     "net_return": round(float((1.0 + net_slice).prod() - 1.0), 4),
+                    "equity_change": eq_after - eq_before,
                     "exit_reason": exit_event,
                 }
             )
@@ -133,6 +137,8 @@ def _extract_trade_log(daily: pd.DataFrame) -> pd.DataFrame:
     if in_trade:
         window = daily.iloc[start_idx:]
         curr_pos = pos_vals[-1]
+        eq_before = float(daily["net_equity"].iloc[start_idx - 1]) if start_idx > 0 else 1.0
+        eq_after = float(daily["net_equity"].iloc[-1])
         trades.append(
             {
                 "direction": "LONG_SPREAD" if curr_pos > 0 else "SHORT_SPREAD",
@@ -143,6 +149,7 @@ def _extract_trade_log(daily: pd.DataFrame) -> pd.DataFrame:
                 "exit_z": round(float(daily["zscore"].iloc[-1]), 2),
                 "gross_return": round(float((1.0 + window["gross_return"]).prod() - 1.0), 4),
                 "net_return": round(float((1.0 + window["net_return"]).prod() - 1.0), 4),
+                "equity_change": eq_after - eq_before,
                 "exit_reason": "TEST_WINDOW_END",
             }
         )
@@ -199,6 +206,8 @@ def backtest_pair(
         raise ValueError("spread_std must be strictly positive.")
 
     df = test_prices[[stock_a, stock_b]].dropna().copy()
+    if df.empty:
+        raise ValueError(f"No overlapping test-period prices available for {stock_a}/{stock_b}.")
     log_a = np.log(df[stock_a])
     log_b = np.log(df[stock_b])
 

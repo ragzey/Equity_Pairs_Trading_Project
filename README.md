@@ -2,9 +2,9 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
-![Tests](https://img.shields.io/badge/Tests-5%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-9%20passing-brightgreen)
 
-A clean, readable Python proof of concept that screens same-sector U.S. stock pairs for **cointegration** on past training years, then paper-trades them on unseen test years after trading and short-borrowing fees.
+A clean, readable Python proof of concept that screens same-sector U.S. stock pairs for **cointegration** on past training years (`2020–2024`), uses two research agents (**Pair Discovery** + **Outlier Risk**) to suggest pairs and flag break risks, and paper-trades them on an unseen 1-year test period (`2025`) after trading and short-borrowing fees.
 
 > **Disclaimer:** This is an educational research tool and paper-trading simulator — **not** a live trading bot or a claim of guaranteed alpha. Historical cointegration does not guarantee future convergence.
 
@@ -27,15 +27,19 @@ A clean, readable Python proof of concept that screens same-sector U.S. stock pa
 
 ```mermaid
 flowchart LR
-    A["1. Load Daily Adj Close Prices (Synthetic Demo or Yahoo Finance)"] --> B["2. Split Past vs. Future (Train vs. Unseen Test)"]
-    B --> C["3. Screen Same-Sector Pairs on Train Only (Cointegration + Half-Life)"]
-    C --> D["4. Freeze Rules & Trade Unseen Test (Z-Score + Next-Day Lag + Fees)"]
-    D --> E["5. Compare Gross vs. Net Returns, Trade Log & Charts"]
+    A["1. Load Daily Adj Close (24 Stocks Across 3 Industries)"] --> B["2. Split Past vs. Future (2020–2024 Train → 2025 Unseen Test)"]
+    B --> C["3. Agent 1: Pair Discovery (Suggests Economic Pairs on Train Only)"]
+    C --> D["4. Quant Screener + Agent 2: Outlier Risk Check (Train Only)"]
+    D --> E["5. Freeze Rules & Paper-Trade Unseen 2025 (+ Fees & GUI)"]
 ```
 
-Instead of hiding everything inside a massive black box, the entire core model lives in **~350 lines across 3 small Python files** (`data.py`, `screener.py`, `backtest.py`) so every financial decision can be inspected and audited:
-- **Only compares same-sector stocks** (Banks, Energy, Consumer Staples) so we aren't mining random unrelated pairs.
-- **Strictly separates past from future:** pairs, hedge ratios, and Z-score baselines are learned **only** on the training years, and trading signals are lagged by 1 day (`.shift(1)`) so we never trade on a price before seeing it.
+Instead of hiding everything inside a massive black box, the entire core model lives in **4 small, readable Python modules** (`data.py`, `screener.py`, `backtest.py`, `agents.py`) so every financial decision can be inspected and audited:
+- **Same 3 industries (24 stocks → 84 candidate pairs):** Banks (`JPM, BAC, WFC, GS, MS, C, USB, PNC`), Energy (`XOM, CVX, COP, SLB, EOG, MPC, VLO, PSX`), and Consumer Staples (`KO, PEP, PG, CL, WMT, COST, KMB, MDLZ`).
+- **Two transparent research agents (strictly zero access to test prices):**
+  - **Pair Discovery Agent:** Suggests top economically linked same-industry pairs with plain-English theses so you can click which ones to test.
+  - **Outlier Risk Agent:** Checks each pair strictly on training data for **hedge-ratio drift**, **recent regime decay**, **4σ+ single-day spread shocks**, **stretched entry starts**, and **business-model asymmetry** (`LOW / MEDIUM / HIGH` risk).
+  - Works **100% offline/free by default** (no API key needed) with an optional Gemini/OpenAI Live LLM toggle.
+- **Strictly separates past from future:** pairs, hedge ratios, risk flags, and Z-score baselines are learned **only** on `2020–2024`, and trading signals are lagged by 1 day (`.shift(1)`) so we never trade on a price before seeing it.
 - **Deducts real-world frictions:** compares **Gross** returns (before fees) against **Net** returns after trading fees (`5 bps` one-way) and short-borrowing fees (`50 bps/year`).
 - **Runs offline out of the box:** ships with a small synthetic demo dataset (`data/sample/`) so anyone can clone and verify the project with zero API keys.
 
@@ -172,21 +176,25 @@ The bundled synthetic dataset includes 3 built-in test cases with known ground t
 *Real bug caught & fixed during testing:* Before adding the stop-loss reset guard (`waiting_for_reset`), `XOM/CVX` stopped out on the regime break and immediately re-entered the next day while `z` was still below `-3.5`, causing **47 whipsaw trades** (`-1.92%` net, `-14.21%` max drawdown). Requiring `|z| <= 0.5` before re-entering cut it to **3 clean trades** (`+3.54%` net, `-3.37%` max drawdown).
 
 ### B. Real U.S. Equities Run (`python run_demo.py --source yahoo`)
-12 large-cap stocks across Banks, Energy, and Consumer Staples (18 same-sector pairs)  
-Train: `2018-01-02` → `2021-12-31` (1,008 days) | Unseen Test: `2022-01-03` → `2024-12-30` (752 days)  
+24 large-cap stocks across Banks, Energy, and Consumer Staples (**84 same-sector pairs**)  
+Train: `2020-01-02` → `2024-12-31` (1,258 days) | Unseen 1-Year Test: `2025-01-02` → `2025-12-31` (250 days)  
 *(Subject to survivorship bias — surviving large-cap tickers only.)*
 
-| Pair | Sector | Return Corr | Hedge $\beta$ | EG p-value | Half-Life | Screen |
-|---|---|---:|---:|---:|---:|---|
-| **`CVX/COP`** | Energy | 0.846 | 0.5433 | **0.0303** | **23.1d** | **PASS** |
-| `XOM/CVX` | Energy | 0.843 | 1.5327 | 0.0975 | 23.3d | FAIL (`p >= 0.05`) |
-| `KO/PEP` | Consumer Staples | 0.739 | 0.6865 | 0.0995 | 33.4d | FAIL (`p >= 0.05`) |
-| `JPM/BAC` | Banks | **0.934** | 0.9484 | **0.4341** | 61.0d | FAIL (`p >= 0.05`, slow HL) |
+**9 of 84 pairs** passed the `2020–2024` training screen (`p < 0.05`, `3 <= half_life <= 60`). Selected highlights combining **Agent 2's pre-test Outlier Risk check** with unseen **2025 results**:
 
-- **Unseen Out-of-Sample Result (`CVX/COP`, 2022–2024):**
-  - **Gross:** `-0.99%` | **Net:** `-1.58%` | **Net Sharpe:** `-0.09` | **Max Drawdown:** `-7.04%` | **Trades:** `5` (`60%` win rate).
-  - **What happened:** Trade #1 entered on `2022-03-03` right into the March 2022 energy shock (`z` spiked to `4.08`), stopped out cleanly in 4 days (`-6.36%`), and stayed safely flat while the relationship stayed broken. Later trades in 2024 recovered most of the loss, but trading + borrow fees kept net return slightly negative.
-  - **Key takeaway:** Static cointegration estimated over 2018–2021 did not survive the 2022 macro regime shift — demonstrating honestly why real quant desks re-estimate relationships dynamically and control frictions carefully.
+| Pair | Sector | Hedge $\beta$ | Train `p` | Agent 2 Outlier Risk (Pre-Test) | 2025 Gross | 2025 Net | Net Sharpe | Trades (Win %) |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `BAC/PNC` | Banks | 0.93 | 0.0014 | **MEDIUM (40/100)** — 5 extreme 4σ+ jumps, sub-industry mix | -5.04% | **-5.51%** | -0.94 | 4 (25%) |
+| `PG/COST` | Staples | 0.37 | 0.0042 | **HIGH (67/100)** — 10 tail jumps, retail vs. household | +1.58% | **+1.00%** | 0.16 | 5 (80%) |
+| `XOM/VLO` | Energy | 1.02 | 0.0153 | **HIGH (82/100)** — beta drift (`0.99 → 0.58`), supermajor vs. refiner | +10.94% | **+10.51%** | 1.20 | 3 (67%) |
+| `USB/PNC` | Banks | 0.75 | 0.0232 | **MEDIUM (25/100)** — 11 tail jumps (2023 regional bank stress) | 0.00% | **0.00%** | 0.00 | 0 (stayed inside ±2σ) |
+| `CVX/COP` | Energy | 0.65 | 0.0335 | **HIGH (82/100)** — beta drift (`0.67 → 0.35`), 8 tail jumps | +4.83% | **+4.17%** | 0.65 | 5 (60%) |
+| `CL/WMT` | Staples | 0.51 | 0.0426 | **HIGH (75/100)** — recent decay (`p = 0.62`), stretched start (`Z = -2.33`) | -4.16% | **-4.26%** | -1.67 | 1 (0%) |
+| `KMB/MDLZ` | Staples | 0.23 | 0.0467 | **HIGH (95/100)** — beta drift (`0.11 → 0.46`), recent decay (`p = 0.72`) | +14.91% | **+14.07%** | 1.39 | 6 (50%) |
+
+- **Key takeaway:** Looking across all 9 passing pairs on an unseen 1-year window (`2025`) shows the real-world nuance of pairs trading:
+  - Several pairs stayed quiet (`0` trades in `USB/PNC`, `WFC/GS`, `MPC/PSX` because spreads stayed inside `±2σ`), some converged profitably (`CVX/COP +4.17%`, `XOM/VLO +10.51%`, `KMB/MDLZ +14.07%`), and others broke (`BAC/PNC -5.51%`, `CL/WMT -4.26%`).
+  - Crucially, **Agent 2 flagged `CL/WMT` before 2025 ever started** (`recent p = 0.62` regime decay + stretched `Z = -2.33` start) and caught the `4σ+` shock risk in `BAC/PNC` before its October 2025 stop-loss!
 
 ---
 
@@ -196,13 +204,15 @@ Train: `2018-01-02` → `2021-12-31` (1,008 days) | Unseen Test: `2022-01-03` �
 Equity_Pairs_Trading_Project/
 ├── src/pairs_poc/
 │   ├── __init__.py     # Clean public package exports
-│   ├── data.py         # Loads daily Adj Close panel (synthetic CSV or cached Yahoo Finance) + train/test split
+│   ├── data.py         # Loads daily Adj Close panel (24 stocks across 3 sectors, 2020-2025) + train/test split
 │   ├── screener.py     # Log-price OLS, Engle-Granger coint(), half-life, and explainable pass/fail table
-│   └── backtest.py     # Frozen-param Z-score state machine, .shift(1) lag, beta sizing, fees, trade log & metrics
-├── run_demo.py         # One-command CLI runner + saves interactive Plotly HTML charts to outputs/
-├── app.py              # Optional 1-file Streamlit explorer with live threshold & fee sliders
+│   ├── backtest.py     # Frozen-param Z-score state machine, .shift(1) lag, beta sizing, fees, trade log & metrics
+│   └── agents.py       # Agent 1 (Pair Discovery) & Agent 2 (Outlier Risk) — offline default + optional Live LLM
+├── run_demo.py         # One-command CLI runner printing agent suggestions, risk checks, metrics & HTML charts
+├── app.py              # Clean single-screen Streamlit GUI (Pairs Trading Explorer)
 ├── tests/
-│   └── test_poc.py     # 5 automated tests verifying the core quant guarantees
+│   ├── test_poc.py     # 5 core quant tests (ground truth, zero leakage, t+1 lag, exact fees, no whipsaw)
+│   └── test_agents.py  # 3 agent tests (3-industry bounds, shock/drift detection, zero test-period leakage)
 ├── data/sample/
 │   └── synthetic_daily_bars.csv  # Small offline demo dataset (no API key needed)
 ├── pyproject.toml      # Dependencies, pytest, and ruff configuration
@@ -258,9 +268,10 @@ streamlit run app.py
 
 ## 7. Honest Limitations
 
-- **Survivorship Bias (Yahoo Finance):** The 12-stock list uses today's surviving large-cap companies rather than point-in-time historical constituents (failed/delisted companies are not included).
+- **Survivorship Bias (Yahoo Finance):** The 24-stock universe uses today's surviving large-cap companies rather than point-in-time historical constituents (failed/delisted companies are not included).
+- **LLM Knowledge-Cutoff Bias (Optional Live LLM Mode):** Default built-in agents are 100% deterministic and strictly restricted to training data (`2020–2024`). If you enable the optional Live LLM toggle (Gemini/OpenAI), remember that pretrained LLMs have general knowledge of public financial history — so Live LLM mode should only be used for qualitative business-model ideation, never as unbiased historical proof.
 - **Flat Short-Borrow Fee:** Assumes a flat `50 bps/year` general collateral borrow fee rather than historical broker locate data.
-- **Single Static Split:** Fits parameters once on the training years rather than updating them periodically.
+- **Single Static Split:** Fits parameters once on the training years (`2020–2024`) and tests on one unseen year (`2025`).
 
 ---
 

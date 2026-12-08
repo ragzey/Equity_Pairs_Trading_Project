@@ -8,6 +8,7 @@ import pandas as pd
 from pairs_poc import (
     BacktestConfig,
     backtest_pair,
+    estimate_half_life,
     load_synthetic_prices,
     screen_pairs,
     split_train_test,
@@ -115,3 +116,19 @@ def test_stop_loss_does_not_whipsaw_reenter() -> None:
     # Should enter once, stop out once, and stay flat until z resets inside +/- 0.5.
     assert res["metrics"]["n_trades"] == 1
     assert res["trades"].iloc[0]["exit_reason"] == "EXIT_STOP_LOSS"
+
+
+def test_half_life_handles_internal_nans_and_trade_equity_reconciles() -> None:
+    # Regression test 1: internal NaN in spread must not crash estimate_half_life.
+    s = pd.Series([0.10, 0.08, np.nan, 0.05, 0.03, 0.02, 0.01, -0.01, -0.005, 0.0, 0.02, 0.01, 0.0])
+    hl = estimate_half_life(s)
+    assert hl > 0
+
+    # Regression test 2: sum of per-trade equity_change must reconcile to total net equity gain.
+    prices = load_synthetic_prices()
+    train, test = split_train_test(prices, train_ratio=0.60)
+    jpm_bac = screen_pairs(train).set_index("pair").loc["JPM/BAC"]
+    res = backtest_pair(test, jpm_bac)
+    total_gain = float(res["daily"]["net_equity"].iloc[-1] - 1.0)
+    summed_trade_gains = float(res["trades"]["equity_change"].sum())
+    np.testing.assert_allclose(summed_trade_gains, total_gain, atol=1e-12)

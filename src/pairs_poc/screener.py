@@ -23,12 +23,11 @@ def estimate_half_life(spread: pd.Series) -> float:
     When -1 < lambda < 0, half_life = -ln(2) / ln(1 + lambda).
     Returns inf if the spread is not mean-reverting (lambda >= 0).
     """
-    lagged = spread.shift(1).dropna()
-    delta = spread.diff().dropna()
-    if len(lagged) < 10:
+    aligned = pd.DataFrame({"lag": spread.shift(1), "delta": spread.diff()}).dropna()
+    if len(aligned) < 10:
         return float("inf")
 
-    lam, _ = np.polyfit(lagged.to_numpy(), delta.to_numpy(), 1)
+    lam, _ = np.polyfit(aligned["lag"].to_numpy(), aligned["delta"].to_numpy(), 1)
     if lam >= 0.0 or (1.0 + lam) <= 0.0:
         return float("inf")
     return float(-np.log(2.0) / np.log(1.0 + lam))
@@ -44,13 +43,16 @@ def screen_pairs(
     """Screen all same-sector pairs using ONLY `train_prices` and return an explainable table.
 
     Returns one row per candidate pair with:
-      - hedge_ratio (beta) and intercept (alpha) from OLS on log prices
+      - hedge_ratio (beta) and intercept (alpha) from OLS on log prices (full float precision)
       - eg_pvalue from the Engle-Granger cointegration test
       - half_life_days (estimated snap-back speed)
       - return_corr (daily return correlation, shown for comparison against cointegration!)
       - spread_mean and spread_std (frozen training stats used later for out-of-sample Z-scores)
       - passed (bool) and reason (plain-English pass/fail explanation)
     """
+    if (train_prices.dropna(how="all") <= 0).any().any():
+        raise ValueError("All stock prices must be strictly positive before taking logarithms.")
+
     log_prices = np.log(train_prices)
     candidate_pairs = get_candidate_pairs(train_prices.columns)
     rows: list[dict[str, object]] = []
@@ -65,7 +67,9 @@ def screen_pairs(
 
         # 1) OLS regression: log(A) = alpha + beta * log(B) + spread
         beta, alpha = np.polyfit(x.to_numpy(), y.to_numpy(), 1)
-        spread = y - (alpha + beta * x)
+        beta_f = float(beta)
+        alpha_f = float(alpha)
+        spread = y - (alpha_f + beta_f * x)
 
         # 2) Engle-Granger cointegration test (null hypothesis: NO cointegration)
         eg_tstat, eg_pvalue, _ = coint(y, x)
@@ -80,8 +84,8 @@ def screen_pairs(
         reasons: list[str] = []
         if eg_pvalue >= max_pvalue:
             reasons.append(f"p={eg_pvalue:.3f} >= {max_pvalue}")
-        if beta <= 0.0:
-            reasons.append(f"beta={beta:.2f} <= 0")
+        if beta_f <= 0.0:
+            reasons.append(f"beta={beta_f:.2f} <= 0")
         if not (min_half_life <= half_life <= max_half_life):
             hl_text = "inf" if not np.isfinite(half_life) else f"{half_life:.1f}d"
             reasons.append(
@@ -97,8 +101,8 @@ def screen_pairs(
                 "stock_b": stock_b,
                 "n_obs": len(pair_df),
                 "return_corr": round(return_corr, 3),
-                "hedge_ratio": round(float(beta), 4),
-                "intercept": round(float(alpha), 4),
+                "hedge_ratio": beta_f,
+                "intercept": alpha_f,
                 "eg_tstat": round(float(eg_tstat), 3),
                 "eg_pvalue": round(float(eg_pvalue), 4),
                 "half_life_days": round(half_life, 1) if np.isfinite(half_life) else float("inf"),
