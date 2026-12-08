@@ -5,6 +5,17 @@ For full line-by-line diffs, see the [GitHub Commit History](https://github.com/
 
 ---
 
+## [0.2.0] - 2026-12-08
+
+### Changed
+- **Redesigned Streamlit GUI (`app.py` — Pairs Trading Explorer):**
+  - Replaced cluttered sidebar/tabs with a clean single-screen layout featuring 3 top controls (`Dataset`, `Choose a Stock Pair`, `Starting Cash`).
+  - Added an instant plain-English verdict banner showing exact `beta`-hedged dollar sizing per leg and 4 key KPI cards (`Ending Balance`, `Before vs. After Fees`, `Trades Taken`, `Worst Drop`).
+  - Added 2 clean side-by-side Plotly charts (`Price Gap Over Time` with Buy/Short/Take-Profit labels and `Simulated Account Value ($)` before vs. after fees).
+  - Tucked trade logs (with human-readable actions & exit reasons), full screened pair comparison, and optional rule/fee sliders into neat collapsed drawers.
+
+---
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
