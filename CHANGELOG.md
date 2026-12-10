@@ -5,6 +5,27 @@ For full line-by-line diffs, see the [GitHub Commit History](https://github.com/
 
 ---
 
+## [0.3.1] - 2026-12-10
+
+### Fixed
+- **Yahoo Cache Safety & Split-Safe Refresh (`data.py`):**
+  - Checked date-range coverage **per ticker** (instead of whole-DataFrame min/max) and replaced refreshed ticker columns over their full union span so `Adj Close` never splices across stock splits or dividends.
+  - Added strict validation for empty/blank ticker lists, `start > end`, `train_ratio` bounds, corrupt 0-byte CSV caches, and all-NaN Yahoo responses (never overwriting a valid cache with bad data).
+- **Degenerate-Series Screening Guards (`screener.py`):**
+  - Rejected frozen/constant price legs (`std <= 1e-12`) and exact collinear spreads cleanly (`passed=False`, `eg_pvalue=1.0`) instead of crashing or emitting false passes; hardened `estimate_half_life()` against constant lags and `LinAlgError`.
+  - Scoped finiteness/positivity validation to candidate tickers only, sorted input indices chronologically, and formatted boundary half-lives to 2 decimals so values like `2.96d` never print as `3.0d outside [3, 60]`.
+- **Backtest Accounting, Last-Day Exits & Precision (`backtest.py`):**
+  - Charged closing turnover fees and preserved true `EXIT_*` exit reasons when a held trade closes on the final day of the test window (instead of dropping the closing fee and mislabeling `TEST_WINDOW_END`).
+  - Separated adverse stop-loss from profitable overshoot across zero (still activating the reset guard on `|z| >= stop_loss_z` dislocations), preserved full float precision on total returns, computed `win_rate` from unrounded `equity_change`, guarded single-day test volatility, and hardened `BacktestConfig` against `NaN`/`inf` and `bool`/non-`int` `max_holding_days`.
+- **Live LLM Model, Auth & Risk-Agent Hardening (`agents.py`):**
+  - Migrated retired `gemini-2.0-flash` to `gemini-2.5-flash` and moved the Gemini API key from URL query parameters to the `x-goog-api-key` HTTP header.
+  - Sanitized JSON `null`/whitespace LLM fields (preventing literal `"None"` cards or blank flags), updated the discovery prompt dynamically to the actual training cutoff year, fixed token/stem focus matching (`"refiners"`, `"investment banks"`, `"retail"`), guarded `max_suggestions <= 0`, and hardened `assess_outlier_risks` against constant legs, collinear recent halves, negative recent beta, and invalid prices.
+- **GUI & CLI Polish (`app.py`, `run_demo.py`, `pyproject.toml`, `README.md`):**
+  - Made PnL Leaderboard and Trade Log numeric columns truly sortable via `st.column_config.NumberColumn`, suppressed unexecuted last-day `ENTER_*` triangles on charts, fixed `$0` neutral KPI delta coloring and `-$0` formatting, cached Live LLM calls across unrelated slider drags, surfaced fallback banners for both Agent 1 and Agent 2, fixed Practice Lab wording, and guarded short-history CLI splits cleanly.
+  - Bumped `pyproject.toml` to `0.3.1` with `streamlit>=1.50,<2.0`, removed stale `src/pairs_screener.egg-info/`, updated stale `README.md` metrics, and expanded automated coverage to **21 passing tests** (`tests/test_poc.py`, `tests/test_agents.py`).
+
+---
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

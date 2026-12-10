@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
+import pytest
+import requests
 
 from pairs_poc import (
     SECTORS,
@@ -12,6 +15,7 @@ from pairs_poc import (
     screen_pairs,
     split_train_test,
 )
+from pairs_poc.agents import GEMINI_MODEL
 
 
 def test_pair_discovery_stays_within_three_industries() -> None:
@@ -69,3 +73,129 @@ def test_outlier_risk_agent_has_zero_future_leakage() -> None:
     risk_b = assess_outlier_risks(train_b, row_b)
 
     assert risk_a == risk_b
+
+
+def test_discover_focus_matching_and_non_positive_limit() -> None:
+    prices = load_synthetic_prices()
+    train, _ = split_train_test(prices, train_ratio=0.60)
+    assert discover_candidate_pairs(train, max_suggestions=0) == []
+    assert discover_candidate_pairs(train, max_suggestions=-2) == []
+
+    # Build a synthetic panel containing refiners (VLO, PSX), supermajor (XOM),
+    # investment banks (GS, MS), retail (WMT, COST), and beverage (KO).
+    dates = pd.bdate_range("2021-01-04", periods=150)
+    rng = np.random.default_rng(42)
+    base = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, size=len(dates))))
+    panel = pd.DataFrame(
+        {
+            "XOM": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "VLO": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "PSX": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "JPM": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "GS": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "MS": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "KO": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "WMT": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+            "COST": base * np.exp(rng.normal(0.0, 0.02, len(dates))),
+        },
+        index=dates,
+    )
+    refiner_picks = discover_candidate_pairs(
+        panel, sector_filter="Energy", focus_note="refiners", max_suggestions=1
+    )
+    assert refiner_picks[0].pair == "VLO/PSX"
+
+    ib_picks = discover_candidate_pairs(
+        panel, sector_filter="Banks", focus_note="investment banks", max_suggestions=1
+    )
+    assert ib_picks[0].pair == "GS/MS"
+
+    retail_picks = discover_candidate_pairs(
+        panel, sector_filter="Consumer Staples", focus_note="retail", max_suggestions=1
+    )
+    assert retail_picks[0].pair == "WMT/COST"
+
+
+def test_gemini_live_llm_uses_2_5_flash_header_and_skips_null_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prices = load_synthetic_prices()
+    train, _ = split_train_test(prices, train_ratio=0.60)
+    jpm_bac = screen_pairs(train).set_index("pair").loc["JPM/BAC"]
+
+    captured: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            # Return null / blank fields to confirm we never turn None into literal "None".
+            payload = (
+                '{"risks": ['
+                '{"title": null, "severity": "HIGH", "detail": null},'
+                '{"title": "   ", "severity": "MEDIUM", "detail": "ignored"}'
+                "]}"
+            )
+            return {"candidates": [{"content": {"parts": [{"text": payload}]}}]}
+
+    def fake_post(url: str, **kwargs: object) -> _FakeResp:
+        captured.append({"url": url, **kwargs})
+        return _FakeResp()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    report = assess_outlier_risks(
+        train, jpm_bac, llm_provider="gemini", api_key="test-secret-key"
+    )
+    assert len(captured) == 1
+    assert GEMINI_MODEL in str(captured[0]["url"])
+    assert "test-secret-key" not in str(captured[0]["url"])
+    headers = captured[0]["headers"]
+    assert isinstance(headers, dict)
+    assert headers["x-goog-api-key"] == "test-secret-key"
+    # Because all LLM risks were blank/null, none should be added and mode must stay Built-in.
+    assert report.agent_mode == "Built-in Risk Agent"
+    assert all(f.title != "None" and f.detail != "None" for f in report.flags)
+
+
+def test_outlier_risk_handles_constant_half_negative_beta_and_invalid_inputs() -> None:
+    dates = pd.bdate_range("2021-01-04", periods=160)
+    rng = np.random.default_rng(11)
+    b_prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, size=len(dates))))
+    a_prices = b_prices * np.exp(rng.normal(0.0, 0.015, size=len(dates)))
+
+    # Freeze stock B in the second half — must not crash coint() or fake recent_pval=0.0.
+    b_frozen = b_prices.copy()
+    b_frozen[80:] = b_frozen[79]
+    frozen_df = pd.DataFrame({"JPM": a_prices, "BAC": b_frozen}, index=dates)
+    row = {
+        "pair": "JPM/BAC",
+        "stock_a": "JPM",
+        "stock_b": "BAC",
+        "sector": "Banks",
+        "intercept": 0.0,
+        "hedge_ratio": 1.0,
+        "spread_mean": 0.0,
+        "spread_std": 0.02,
+    }
+    report = assess_outlier_risks(frozen_df, row)
+    assert report.overall_level == "HIGH"
+    assert any("Frozen" in f.title or "untestable" in f.title for f in report.flags)
+
+    # Flip stock A inversely to stock B in the second half -> negative recent beta.
+    a_flip = a_prices.copy()
+    a_flip[80:] = 100.0 * (b_prices[80:] / b_prices[80]) ** (-1.0)
+    flip_df = pd.DataFrame({"JPM": a_flip, "BAC": b_prices}, index=dates)
+    flip_report = assess_outlier_risks(flip_df, row)
+    assert any("Non-positive recent hedge ratio" in f.title for f in flip_report.flags)
+
+    # Invalid inputs (non-positive / inf / empty) must raise ValueError cleanly.
+    bad_df = frozen_df.copy()
+    bad_df.iloc[5, 0] = np.inf
+    with pytest.raises(ValueError, match="Non-finite or non-positive"):
+        assess_outlier_risks(bad_df, row)
+
+    empty_df = pd.DataFrame({"JPM": [np.nan] * 5, "BAC": [100.0] * 5}, index=dates[:5])
+    with pytest.raises(ValueError, match="No overlapping"):
+        assess_outlier_risks(empty_df, row)

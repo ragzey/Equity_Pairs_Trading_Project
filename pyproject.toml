@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pairs-poc"
-version = "0.1.0"
+version = "0.3.1"
 description = "Simple, reproducible Proof-of-Concept equity pairs trading screener and backtester."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,11 +20,11 @@ dependencies = [
 
 [project.optional-dependencies]
 yahoo = ["yfinance>=0.2.40,<1.0"]
-app = ["streamlit>=1.32,<2.0"]
+app = ["streamlit>=1.50,<2.0"]
 dev = ["pytest>=8.0,<9.0", "ruff>=0.4,<1.0"]
 all = [
     "yfinance>=0.2.40,<1.0",
-    "streamlit>=1.32,<2.0",
+    "streamlit>=1.50,<2.0",
     "pytest>=8.0,<9.0",
     "ruff>=0.4,<1.0",
 ]

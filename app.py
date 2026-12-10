@@ -6,6 +6,8 @@ Launch locally with:
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -44,6 +46,25 @@ st.markdown(
 )
 
 
+def _fmt_signed_usd(value: float) -> str:
+    """Format dollar PnL cleanly as +$1,234, -$1,234, or $0 (never +$0 or -$0)."""
+    if not math.isfinite(value):
+        return "N/A"
+    rounded = round(value)
+    if rounded == 0:
+        return "$0"
+    return f"+${rounded:,.0f}" if rounded > 0 else f"-${abs(rounded):,.0f}"
+
+
+def _clean_zero_usd(series: pd.Series) -> pd.Series:
+    """Avoid displaying '-$0' for tiny negative values that round to zero whole dollars."""
+    return series.where(~((series <= 0.0) & (series > -0.5)), 0.0)
+
+
+def _plural_trades(count: int) -> str:
+    return "1 trade" if count == 1 else f"{count} trades"
+
+
 def _exit_label(reason: str, max_holding_days: int) -> str:
     labels = {
         "EXIT_MEAN_REVERSION": "Gap snapped back (Profit target)",
@@ -76,6 +97,46 @@ def _load_screen_and_risks(
         for _, row in screened_df.iterrows()
     }
     return train_df, test_df, screened_df, risks_by_pair
+
+
+@st.cache_data(ttl=300, show_spinner="Asking Pair Discovery Agent...")
+def _cached_discover(
+    source_key: str,
+    _train_df: pd.DataFrame,
+    _screened_df: pd.DataFrame,
+    sector_filter: str,
+    focus_note: str,
+    llm_provider: str,
+    api_key: str,
+) -> list[object]:
+    """Cache Pair Discovery output so unrelated slider drags do not re-fire LLM calls."""
+    return discover_candidate_pairs(
+        _train_df,
+        screened_df=_screened_df,
+        sector_filter=sector_filter,
+        focus_note=focus_note,
+        max_suggestions=4,
+        llm_provider=llm_provider,
+        api_key=api_key,
+    )
+
+
+@st.cache_data(ttl=300, show_spinner="Running Live LLM Outlier Risk check...")
+def _cached_llm_risk(
+    source_key: str,
+    pair_name: str,
+    _train_df: pd.DataFrame,
+    _pair_row: pd.Series,
+    llm_provider: str,
+    api_key: str,
+) -> object:
+    """Cache Live LLM Outlier Risk output per pair so unrelated sliders stay instant."""
+    return assess_outlier_risks(
+        _train_df,
+        _pair_row,
+        llm_provider=llm_provider,
+        api_key=api_key,
+    )
 
 
 def _slice_test_window(test_df: pd.DataFrame, window_label: str) -> pd.DataFrame:
@@ -179,8 +240,11 @@ def _plot_gap_chart(result: dict[str, object], cfg: BacktestConfig) -> go.Figure
         annotation_font_color="#16a34a",
     )
 
-    long_entries = daily.loc[daily["signal_event"] == "ENTER_LONG"]
-    short_entries = daily.loc[daily["signal_event"] == "ENTER_SHORT"]
+    # Last-day ENTER_* signals cannot fill until t+1 (outside the test window),
+    # whereas last-day EXIT_* signals do close and incur closing fees.
+    exec_entries = daily.iloc[:-1] if len(daily) > 1 else daily.iloc[0:0]
+    long_entries = exec_entries.loc[exec_entries["signal_event"] == "ENTER_LONG"]
+    short_entries = exec_entries.loc[exec_entries["signal_event"] == "ENTER_SHORT"]
     exits = daily.loc[daily["signal_event"].str.startswith("EXIT_")]
 
     fig.add_trace(
@@ -270,8 +334,9 @@ def _plot_account_chart(result: dict[str, object], starting_cash: float) -> go.F
 # ---------------------------------------------------------------------------
 st.title("Pairs Trading Explorer")
 st.caption(
-    "Trains on 2020–2024, automatically backtests & ranks pairs by unseen 2025 PnL, "
-    "scouts pairs with Agent 1, and checks outlier break risks with Agent 2."
+    "Screens same-sector pairs strictly on past training data, automatically backtests & "
+    "ranks them on unseen future data, scouts ideas with Agent 1, and checks outlier break "
+    "risks with Agent 2."
 )
 
 col_src, col_ind, col_len, col_cash = st.columns([1.6, 0.9, 1.0, 0.85])
@@ -320,7 +385,7 @@ with st.expander("⚙️ Customize Thresholds, Backtest Window, Fees & AI Mode (
     stop_z = r2.slider("Stop-Loss Limit (Z)", 2.5, 5.0, 3.5, 0.25)
     test_horizon = r3.selectbox(
         "Backtest Test Length",
-        ["Full Test Window (1 Yr)", "6 Months (126d)", "3 Months (63d)"],
+        ["Full Test Window", "6 Months (126d)", "3 Months (63d)"],
         help="How much of the unseen post-training period to trade.",
     )
     one_way_bps = r4.slider("Trading Fee (bps)", 0.0, 25.0, 5.0, 1.0)
@@ -342,9 +407,9 @@ with st.expander("⚙️ Customize Thresholds, Backtest Window, Fees & AI Mode (
         placeholder="e.g. refiners, investment banks, retail",
     )
     api_key = a3.text_input(
-        "API Key (only for Live LLM mode)",
+        "API Key (Live LLM mode only)",
         type="password",
-        placeholder="Leave blank for Built-in mode",
+        placeholder="Optional if GEMINI_API_KEY / OPENAI_API_KEY is set",
     )
 
 if entry_z >= stop_z:
@@ -360,9 +425,17 @@ llm_provider = (
 try:
     train, full_test, screened, risks_map = _load_screen_and_risks(source_key)
 except Exception as exc:  # noqa: BLE001
-    st.error(
-        f"Could not load Yahoo Finance data ({exc}). Switch to **Practice Lab (Offline)** above."
-    )
+    if source_key == "yahoo":
+        st.error(
+            f"Could not load Yahoo Finance data ({exc}). "
+            "Switch to **Practice Lab (Offline)** above."
+        )
+    else:
+        st.error(f"Could not load Practice Lab data ({exc}).")
+    st.stop()
+
+if screened.empty:
+    st.warning("Not enough training history to screen any pairs in the current dataset.")
     st.stop()
 
 test = _slice_test_window(full_test, test_horizon)
@@ -405,8 +478,8 @@ with lb_col2:
         "Rank training-passed pairs only",
         value=True,
         help=(
-            "ON (recommended): only ranks pairs that passed the 2020–2024 training screen. "
-            "OFF: ranks all pairs in the industry (including failed ones) for comparison."
+            "ON (recommended): only ranks pairs that passed the training-period cointegration "
+            "screen. OFF: ranks all pairs in the industry (including failed ones) for comparison."
         ),
     )
 
@@ -433,26 +506,40 @@ leaderboard_display = pd.DataFrame(
         "Training Screen": leaderboard_src["screen_status"],
         "Outlier Risk": leaderboard_src["risk_level"],
         "Trades": leaderboard_src["n_trades"],
-        "Avg Days Held": leaderboard_src["avg_hold_days"].map(lambda v: f"{v:.1f}d"),
-        "Win Rate": leaderboard_src["win_rate"].map(lambda v: f"{v:.0%}"),
-        "Gross Return": leaderboard_src["gross_return"].map(lambda v: f"{v:+.2%}"),
-        "Net Return": leaderboard_src["net_return"].map(lambda v: f"{v:+.2%}"),
-        "Net PnL ($)": leaderboard_src["net_pnl_usd"].map(lambda v: f"${v:+,.0f}"),
-        "Net Sharpe": leaderboard_src["net_sharpe"].map(lambda v: f"{v:.2f}"),
+        "Avg Days Held": leaderboard_src["avg_hold_days"],
+        "Win Rate": leaderboard_src["win_rate"] * 100.0,
+        "Gross Return": leaderboard_src["gross_return"],
+        "Net Return": leaderboard_src["net_return"],
+        "Net PnL ($)": _clean_zero_usd(leaderboard_src["net_pnl_usd"]),
+        "Net Sharpe": leaderboard_src["net_sharpe"],
     }
 )
-st.dataframe(leaderboard_display, width="stretch", hide_index=True)
+st.dataframe(
+    leaderboard_display,
+    width="stretch",
+    hide_index=True,
+    column_config={
+        "Rank": st.column_config.NumberColumn("Rank", format="%d"),
+        "Trades": st.column_config.NumberColumn("Trades", format="%d"),
+        "Avg Days Held": st.column_config.NumberColumn("Avg Days Held", format="%.1fd"),
+        "Win Rate": st.column_config.NumberColumn("Win Rate", format="%.0f%%"),
+        "Gross Return": st.column_config.NumberColumn("Gross Return", format="percent"),
+        "Net Return": st.column_config.NumberColumn("Net Return", format="percent"),
+        "Net PnL ($)": st.column_config.NumberColumn("Net PnL ($)", format="dollar", step=1),
+        "Net Sharpe": st.column_config.NumberColumn("Net Sharpe", format="%.2f"),
+    },
+)
 
 # ---------------------------------------------------------------------------
 # 3. Agent 1 — Pair Discovery Scout & Pair Selector
 # ---------------------------------------------------------------------------
 st.divider()
-suggestions = discover_candidate_pairs(
-    train,
-    screened_df=screened,
+suggestions = _cached_discover(
+    source_key=source_key,
+    _train_df=train,
+    _screened_df=screened,
     sector_filter=sector_filter,
     focus_note=focus_note,
-    max_suggestions=4,
     llm_provider=llm_provider,
     api_key=api_key,
 )
@@ -491,7 +578,7 @@ if suggestions:
             st.write(sug.thesis)
             pair_pnl = float(pnl_lookup.get(sug.pair, 0.0))
             st.caption(
-                f"Train p={sug.preview_pvalue:.3f} | Test PnL: **${pair_pnl:+,.0f}**"
+                f"Train p={sug.preview_pvalue:.3f} | Test PnL: **{_fmt_signed_usd(pair_pnl)}**"
             )
             is_active = st.session_state[state_key] == sug.pair
             st.button(
@@ -505,8 +592,8 @@ if suggestions:
 
 pair_display = {
     row["pair"]: (
-        f"#{row['rank']} by PnL ({row['net_pnl_usd']:+,.0f}$)  |  "
-        f"{row['screen_status']}  {row['pair']}  ({row['sector']})"
+        f"{row['screen_status']}  {row['pair']}  ({row['sector']})  —  "
+        f"Test PnL: {_fmt_signed_usd(float(row['net_pnl_usd']))}"
     )
     for _, row in ranked_all.iterrows()
 }
@@ -523,7 +610,14 @@ selected_pair = st.selectbox(
 pair_row = filtered_screen.loc[filtered_screen["pair"] == selected_pair].iloc[0]
 result = results_map[selected_pair]
 risk = (
-    assess_outlier_risks(train, pair_row, llm_provider=llm_provider, api_key=api_key)
+    _cached_llm_risk(
+        source_key=source_key,
+        pair_name=selected_pair,
+        _train_df=train,
+        _pair_row=pair_row,
+        llm_provider=llm_provider,
+        api_key=api_key,
+    )
     if llm_provider != "none"
     else risks_map[selected_pair]
 )
@@ -550,10 +644,18 @@ with v_col:
             f"and **${leg_b_usd:,.0f}** in the opposite direction on **{stock_b}**."
         )
     else:
+        corr_val = float(pair_row["return_corr"])
+        corr_str = f"{corr_val:.2f}" if math.isfinite(corr_val) else "N/A"
+        leg_dir_note = (
+            "in the **same** direction (negative beta — moves inversely!)"
+            if beta < 0
+            else "in the opposite direction"
+        )
         st.warning(
             f"**{selected_pair} failed training** ({train_span}) — "
-            f"daily corr `{pair_row['return_corr']:.2f}`, but `{pair_row['reason']}`.  \n"
-            f"Showing the unseen {test_span} result below anyway so you can see how it behaves."
+            f"daily corr `{corr_str}`, but `{pair_row['reason']}`.  \n"
+            f"Sizing puts **${leg_a_usd:,.0f}** in **{stock_a}** and **${leg_b_usd:,.0f}** "
+            f"{leg_dir_note} on **{stock_b}**."
         )
 
 with r_col:
@@ -564,6 +666,11 @@ with r_col:
         st.warning(f"{risk_header}  \n{risk.summary}")
     else:
         st.success(f"{risk_header}  \n{risk.summary}")
+    if llm_provider != "none" and "Live LLM" not in risk.agent_mode:
+        st.info(
+            "Live LLM risk commentary was unavailable — showing **Built-in Risk Agent** "
+            "diagnostics instead."
+        )
 
 with st.expander(
     f"⚠️ What Could Break {selected_pair}? ({len(risk.flags)} risk checks from training)"
@@ -575,11 +682,19 @@ with st.expander(
         icon = "🔴" if flag.severity == "HIGH" else ("🟠" if flag.severity == "MEDIUM" else "🟢")
         st.markdown(f"{icon} **{flag.category} — {flag.title}**  \n{flag.detail}")
 
+if abs(round(net_profit_usd)) == 0:
+    balance_delta = "$0 (0.0%)"
+    balance_delta_color = "off"
+else:
+    balance_delta = f"{_fmt_signed_usd(net_profit_usd)} ({m['total_net_return']:+.1%})"
+    balance_delta_color = "normal"
+
 m1, m2, m3, m4 = st.columns(4)
 m1.metric(
     f"Ending Balance ({test_span})",
     f"${ending_cash:,.0f}",
-    f"{net_profit_usd:+,.0f} ({m['total_net_return']:+.1%})",
+    balance_delta,
+    delta_color=balance_delta_color,
 )
 m2.metric(
     "Return Before vs. After Fees",
@@ -589,7 +704,7 @@ m2.metric(
 )
 m3.metric(
     "Trades & Avg Length",
-    f"{m['n_trades']} trades",
+    _plural_trades(int(m["n_trades"])),
     (
         f"{m['win_rate']:.0%} win · avg {m['avg_holding_days']:.1f}d (max {max_holding_days}d)"
         if m["n_trades"] > 0
@@ -615,22 +730,32 @@ with ch2:
 # ---------------------------------------------------------------------------
 trades_df = result["trades"]
 with st.expander(
-    f"📋 See Every Trade for {selected_pair} ({len(trades_df)} trades in {test_span})"
+    f"📋 See Every Trade for {selected_pair} ({_plural_trades(len(trades_df))} in {test_span})"
 ):
     if trades_df.empty:
         st.write("No trades were triggered during the unseen test period under these rules.")
     else:
         readable_trades = trades_df.copy()
+        long_label = (
+            f"Buy {stock_a} / Buy {stock_b} (neg beta)"
+            if beta < 0
+            else f"Buy {stock_a} / Short {stock_b}"
+        )
+        short_label = (
+            f"Short {stock_a} / Short {stock_b} (neg beta)"
+            if beta < 0
+            else f"Short {stock_a} / Buy {stock_b}"
+        )
         readable_trades["Action"] = readable_trades["direction"].map(
             {
-                "LONG_SPREAD": f"Buy {stock_a} / Short {stock_b}",
-                "SHORT_SPREAD": f"Short {stock_a} / Buy {stock_b}",
+                "LONG_SPREAD": long_label,
+                "SHORT_SPREAD": short_label,
             }
         )
-        readable_trades["Net Profit ($)"] = (
+        readable_trades["Net Profit ($)"] = _clean_zero_usd(
             readable_trades["equity_change"] * starting_cash
-        ).map(lambda x: f"${x:+,.0f}")
-        readable_trades["Net Return"] = readable_trades["net_return"].map(lambda x: f"{x:+.2%}")
+        )
+        readable_trades["Net Return"] = readable_trades["net_return"]
         readable_trades["Why It Closed"] = readable_trades["exit_reason"].map(
             lambda r: _exit_label(str(r), max_holding_days)
         )
@@ -653,6 +778,13 @@ with st.expander(
             ),
             width="stretch",
             hide_index=True,
+            column_config={
+                "Days Held": st.column_config.NumberColumn("Days Held", format="%d"),
+                "Net Profit ($)": st.column_config.NumberColumn(
+                    "Net Profit ($)", format="dollar", step=1
+                ),
+                "Net Return": st.column_config.NumberColumn("Net Return", format="percent"),
+            },
         )
 
 n_pass = int(filtered_screen["passed"].sum())
@@ -686,6 +818,21 @@ with st.expander(
     )
     st.dataframe(clean_screen, width="stretch", hide_index=True)
 
+n_stocks = len(train.columns)
+n_total_pairs = len(screened)
+universe_note = (
+    f"The {n_stocks}-stock universe ({n_total_pairs} same-sector pairs) reflects today's "
+    "surviving large-cap companies across Banks, Energy, and Consumer Staples — failed or "
+    "delisted firms are not included. Results illustrate the methodology rather than an "
+    "unbiased historical fund test."
+    if source_key == "yahoo"
+    else (
+        f"Practice Lab uses a bundled {n_stocks}-stock synthetic dataset ({n_total_pairs} "
+        "same-sector pairs) with known ground-truth pairs for offline verification. Real U.S. "
+        "Stocks mode uses 24 surviving large-cap stocks, which is subject to survivorship bias."
+    )
+)
+
 with st.expander("📌 Model Assumptions & Explanations"):
     st.markdown(
         f"""
@@ -695,10 +842,8 @@ with st.expander("📌 Model Assumptions & Explanations"):
         1. **Prices & Corporate Actions (`Adjusted Close`):**
            Uses daily Adjusted Close prices so stock splits and dividends are automatically
            accounted for and never create fake jumps in the spread or P&L.
-        2. **Survivorship Bias (Real U.S. Stocks):**
-           The 24-stock universe reflects today's surviving large-cap companies across Banks,
-           Energy, and Consumer Staples — failed or delisted firms are not included. Results
-           illustrate the methodology rather than an unbiased historical fund test.
+        2. **Universe & Survivorship Bias:**
+           {universe_note}
         3. **Frozen Training Parameters & Honest PnL Ranking (`{train_span}` → `{test_span}`):**
            The hedge ratio (`beta = {beta:.2f}`), intercept, spread mean/volatility, and Outlier
            Risk flags are fit **strictly on the training window** and held constant across the
@@ -709,11 +854,12 @@ with st.expander("📌 Model Assumptions & Explanations"):
            A signal observed at day `t-1`'s close determines the position held from close `t-1`
            to close `t` (zero same-day look-ahead). Assumes clean daily fills, fractional shares,
            and available shares to short-sell without hard-to-borrow rejections.
-        5. **Beta-Hedged Capital Sizing (`100%` Gross Exposure):**
-           Each active trade allocates `1 / (1 + |beta|)` (**${leg_a_usd:,.0f}** in **{stock_a}**)
-           and `|beta| / (1 + |beta|)` (**${leg_b_usd:,.0f}** in **{stock_b}**) so total gross
-           exposure equals 100% of your starting cash (**${starting_cash:,.0f}**). Idle cash
-           earns `0%` (no T-bill interest or margin financing rebate added).
+        5. **Beta-Hedged Capital Sizing (`100%` Daily-Rebalanced Gross Exposure):**
+           Each active day allocates `1 / (1 + |beta|)` (**${leg_a_usd:,.0f}** initial in
+           **{stock_a}**) and `|beta| / (1 + |beta|)` (**${leg_b_usd:,.0f}** initial in
+           **{stock_b}**) of current compounded account equity (rebalanced daily to maintain
+           100% gross exposure). Idle cash earns `0%` (no T-bill interest or margin financing
+           rebate added).
         6. **Trading & Short-Borrow Fees:**
            - **Trading cost (`{one_way_bps:.0f} bps` = `{one_way_bps / 100:.2f}%` one-way):**
              Deducted on leg turnover whenever opening or closing a trade to approximate
@@ -722,11 +868,12 @@ with st.expander("📌 Model Assumptions & Explanations"):
              Charged daily (`rate / 252`) on the shorted leg as a flat large-cap general
              collateral estimate — **not** historical broker locate feeds.
         7. **Signal, Trade Length & Risk Rules:**
-           Pre-specified Z-score thresholds: enter at `±{entry_z:.2f}`, take profit inside
-           `±{exit_z:.2f}`, stop-loss at `±{stop_z:.2f}` (plus a **reset guard** staying flat
-           until the gap returns inside `±{exit_z:.2f}` to avoid stop-loss whipsaw), and a
-           configurable **`{max_holding_days}`-day maximum trade length**. Sharpe ratio uses a
-           `0%` excess return baseline.
+           Pre-specified Z-score thresholds: enter at `±{entry_z:.2f}`, take profit once the
+           gap reaches or crosses `±{exit_z:.2f}` (`EXIT_MEAN_REVERSION`), stop-loss on an
+           adverse move to `±{stop_z:.2f}` (`EXIT_STOP_LOSS`), and a **reset guard** staying
+           flat after any `±{stop_z:.2f}` dislocation (adverse stop or extreme overshoot) until
+           the gap returns inside `±{exit_z:.2f}`, plus a configurable **`{max_holding_days}`-day
+           maximum trade length**. Sharpe ratio uses a `0%` excess return baseline.
         8. **Research Agents & Live LLM Disclosure:**
            The built-in Pair Discovery and Outlier Risk agents are 100% deterministic and never
            touch unseen test prices. If optional Live LLM mode (Gemini/OpenAI) is enabled, note

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,6 +22,10 @@ from statsmodels.tsa.stattools import coint
 
 from pairs_poc.data import SECTORS, SUB_INDUSTRIES, TICKER_TO_SECTOR
 from pairs_poc.screener import screen_pairs
+
+# Active Gemini model (gemini-2.0-flash was retired June 2026).
+GEMINI_MODEL = "gemini-2.5-flash"
+OPENAI_MODEL = "gpt-4o-mini"
 
 # Curated sub-industry economic rationales (used by the built-in Pair Discovery Agent).
 _SUB_INDUSTRY_THESIS: dict[str, str] = {
@@ -133,6 +138,33 @@ class RiskReport:
     agent_mode: str = "Built-in Risk Agent"
 
 
+def _clean_text(value: object, fallback: str = "") -> str:
+    """Convert JSON string fields safely without turning None into literal 'None'."""
+    if value is None:
+        return fallback
+    text = str(value).strip()
+    return text if text else fallback
+
+
+def _focus_matches(focus_note: str, searchable: str) -> bool:
+    """Token/stem match so keywords like 'refiners' or 'investment banks' match naturally."""
+    tokens = re.findall(r"[a-z0-9]+", focus_note.lower())
+    if not tokens:
+        return False
+    target = searchable.lower()
+    for tok in tokens:
+        stem = tok
+        if len(stem) > 5 and stem.endswith("ers"):
+            stem = stem[:-3]
+        elif len(stem) > 4 and stem.endswith("es"):
+            stem = stem[:-2]
+        elif len(stem) > 3 and stem.endswith("s"):
+            stem = stem[:-1]
+        if stem not in target:
+            return False
+    return True
+
+
 def _call_llm_json(
     prompt: str,
     *,
@@ -140,7 +172,7 @@ def _call_llm_json(
     api_key: str,
     timeout_s: int = 20,
 ) -> dict[str, object] | list[object] | None:
-    """Minimal dependency-free JSON call to Gemini or OpenAI REST APIs."""
+    """Minimal dependency-free JSON call to Gemini or OpenAI REST APIs (header auth)."""
     key = api_key.strip()
     if not key:
         return None
@@ -149,8 +181,9 @@ def _call_llm_json(
         if provider == "gemini":
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.0-flash:generateContent?key={key}"
+                f"{GEMINI_MODEL}:generateContent"
             )
+            headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -158,7 +191,7 @@ def _call_llm_json(
                     "responseMimeType": "application/json",
                 },
             }
-            resp = requests.post(url, json=payload, timeout=timeout_s)
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout_s)
             resp.raise_for_status()
             text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(text)
@@ -167,7 +200,7 @@ def _call_llm_json(
             url = "https://api.openai.com/v1/chat/completions"
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
             payload = {
-                "model": "gpt-4o-mini",
+                "model": OPENAI_MODEL,
                 "temperature": 0.2,
                 "response_format": {"type": "json_object"},
                 "messages": [
@@ -224,6 +257,9 @@ def discover_candidate_pairs(
     Uses strictly `train_prices` (zero access to test data) to combine economic similarity
     (same sub-industry + focus alignment) with training-period cointegration screening.
     """
+    if max_suggestions <= 0:
+        return []
+
     screened = screened_df.copy() if screened_df is not None else screen_pairs(train_prices)
     if screened.empty:
         return []
@@ -245,21 +281,25 @@ def discover_candidate_pairs(
             sec: [t for t in tks if t in train_prices.columns]
             for sec, tks in allowed_sectors.items()
         }
-        focus_text = focus_note or "best economic substitutes across sectors"
+        focus_text = focus_note.strip() or "best economic substitutes across sectors"
+        train_end_str = (
+            train_prices.index.max().strftime("%Y-%m-%d")
+            if not train_prices.empty
+            else "the training end date"
+        )
         prompt = (
             "You are an equity pairs-trading research analyst.\n"
             f"Allowed industries & tickers: {json.dumps(available_in_train)}.\n"
             f"User focus preference: '{focus_text}'.\n"
             f"Select up to {max_suggestions} SAME-INDUSTRY pairs strictly from the allowed tickers "
             "that have the strongest economic reason to move together. Do NOT forecast future "
-            "returns or cite post-2024 price outcomes.\n"
+            f"returns or cite price outcomes after {train_end_str}.\n"
             'Return JSON: {"pairs": [{"stock_a": "XOM", "stock_b": "CVX", '
             '"thesis": "One concise sentence explaining their shared economic drivers."}]}'
         )
         llm_out = _call_llm_json(prompt, provider=llm_provider, api_key=resolved_key)
         if isinstance(llm_out, dict) and isinstance(llm_out.get("pairs"), list):
             lookup = {row["pair"]: row for _, row in screened.iterrows()}
-            # Also allow reversed pair lookup (e.g. CVX/XOM -> XOM/CVX).
             rev_lookup = {
                 f"{row['stock_b']}/{row['stock_a']}": row for _, row in screened.iterrows()
             }
@@ -268,8 +308,8 @@ def discover_candidate_pairs(
             for item in llm_out["pairs"]:
                 if not isinstance(item, dict):
                     continue
-                a = str(item.get("stock_a", "")).strip().upper()
-                b = str(item.get("stock_b", "")).strip().upper()
+                a = _clean_text(item.get("stock_a")).upper()
+                b = _clean_text(item.get("stock_b")).upper()
                 row = lookup.get(f"{a}/{b}")
                 if row is None:
                     row = rev_lookup.get(f"{a}/{b}")
@@ -279,6 +319,7 @@ def discover_candidate_pairs(
                 sub_label, _ = _build_thesis(
                     str(row["stock_a"]), str(row["stock_b"]), str(row["sector"])
                 )
+                thesis_text = _clean_text(item.get("thesis"), "Same-sector economic peers.")
                 llm_suggestions.append(
                     PairSuggestion(
                         pair=str(row["pair"]),
@@ -286,7 +327,7 @@ def discover_candidate_pairs(
                         stock_b=str(row["stock_b"]),
                         sector=str(row["sector"]),
                         sub_industry=sub_label,
-                        thesis=str(item.get("thesis", "")).strip() or "Same-sector economic peers.",
+                        thesis=thesis_text,
                         preview_corr=float(row["return_corr"]),
                         preview_beta=float(row["hedge_ratio"]),
                         preview_pvalue=float(row["eg_pvalue"]),
@@ -299,7 +340,7 @@ def discover_candidate_pairs(
                 return llm_suggestions[:max_suggestions]
 
     # Built-in deterministic Pair Discovery Agent (zero API key required).
-    focus_lower = focus_note.strip().lower()
+    focus_clean = focus_note.strip()
     scored_rows: list[tuple[float, PairSuggestion]] = []
 
     for _, row in screened.iterrows():
@@ -308,7 +349,9 @@ def discover_candidate_pairs(
         sector = str(row["sector"])
         sub_label, thesis = _build_thesis(stock_a, stock_b, sector)
 
-        same_sub = SUB_INDUSTRIES.get(stock_a) == SUB_INDUSTRIES.get(stock_b)
+        sub_a = SUB_INDUSTRIES.get(stock_a)
+        sub_b = SUB_INDUSTRIES.get(stock_b)
+        same_sub = sub_a is not None and sub_a == sub_b
         passed = bool(row["passed"])
         pval = float(row["eg_pvalue"])
         corr = float(row["return_corr"])
@@ -319,12 +362,14 @@ def discover_candidate_pairs(
             score += 3.0
         if passed:
             score += 4.0
-        score += max(0.0, 1.0 - pval) * 2.0
-        score += max(0.0, corr) * 0.5
+        if np.isfinite(pval):
+            score += max(0.0, 1.0 - pval) * 2.0
+        if np.isfinite(corr):
+            score += max(0.0, corr) * 0.5
 
-        if focus_lower:
-            searchable = f"{sector} {sub_label} {stock_a} {stock_b} {thesis}".lower()
-            if focus_lower in searchable:
+        if focus_clean:
+            searchable = f"{sector} {sub_label} {stock_a} {stock_b} {thesis}"
+            if _focus_matches(focus_clean, searchable):
                 score += 5.0
 
         suggestion = PairSuggestion(
@@ -346,7 +391,7 @@ def discover_candidate_pairs(
 
     # When viewing all 3 industries without a keyword filter, ensure each industry is
     # represented first before filling remaining slots by overall score.
-    if sector_filter == "All" and not focus_lower and max_suggestions >= 3:
+    if sector_filter == "All" and not focus_clean and max_suggestions >= 3:
         picked: list[PairSuggestion] = []
         used_pairs: set[str] = set()
         for sec in SECTORS:
@@ -385,7 +430,16 @@ def assess_outlier_risks(
     spread_mean = float(pair_row["spread_mean"])
     spread_std = float(pair_row["spread_std"])
 
-    df = np.log(train_prices[[stock_a, stock_b]].dropna())
+    if not all(np.isfinite(v) for v in (alpha, beta, spread_mean, spread_std)):
+        raise ValueError(f"Non-finite frozen parameters provided for {pair_name}.")
+
+    raw_pair = train_prices[[stock_a, stock_b]].dropna().sort_index()
+    if raw_pair.empty:
+        raise ValueError(f"No overlapping training prices available for {pair_name}.")
+    vals = raw_pair.to_numpy(dtype=float)
+    if not (np.isfinite(vals).all() and (vals > 0).all()):
+        raise ValueError(f"Non-finite or non-positive training prices found for {pair_name}.")
+    df = np.log(raw_pair)
     y = df[stock_a]
     x = df[stock_b]
     spread = y - (alpha + beta * x)
@@ -396,62 +450,120 @@ def assess_outlier_risks(
     # --- Quantitative Check 1: Hedge Ratio Drift (1st half vs 2nd half of training) ---
     mid = len(df) // 2
     if mid >= 40:
-        beta_first, _ = np.polyfit(x.iloc[:mid].to_numpy(), y.iloc[:mid].to_numpy(), 1)
-        beta_second, _ = np.polyfit(x.iloc[mid:].to_numpy(), y.iloc[mid:].to_numpy(), 1)
-        rel_drift = abs(beta_second - beta_first) / max(abs(beta_first), 1e-6)
-        if rel_drift >= 0.35 or beta_second <= 0.0:
+        x1, y1 = x.iloc[:mid], y.iloc[:mid]
+        x2, y2 = x.iloc[mid:], y.iloc[mid:]
+        if float(x1.std(ddof=1)) <= 1e-12 or float(x2.std(ddof=1)) <= 1e-12:
             score += 30
             flags.append(
                 RiskFlag(
                     category="Hedge Ratio Drift",
                     severity="HIGH",
-                    title=f"Unstable hedge ratio ({beta_first:.2f} → {beta_second:.2f})",
+                    title="Frozen / zero-variance price leg detected",
                     detail=(
-                        f"Beta shifted by {rel_drift:.0%} between the first and second half of "
-                        "training. A drifting hedge ratio can fail to neutralize sector swings."
+                        f"{stock_b} had flat prices in at least half of training, making the "
+                        "hedge ratio undefined."
                     ),
                 )
             )
-        elif rel_drift >= 0.20:
-            score += 15
-            flags.append(
-                RiskFlag(
-                    category="Hedge Ratio Drift",
-                    severity="MEDIUM",
-                    title=f"Moderate hedge ratio drift ({beta_first:.2f} → {beta_second:.2f})",
-                    detail=(
-                        f"Beta changed by {rel_drift:.0%} across training; monitor for volatility "
-                        "regime shifts between the two legs."
-                    ),
+        else:
+            beta_first, _ = np.polyfit(x1.to_numpy(), y1.to_numpy(), 1)
+            beta_second, _ = np.polyfit(x2.to_numpy(), y2.to_numpy(), 1)
+            rel_drift = abs(beta_second - beta_first) / max(abs(beta_first), 1e-6)
+            if beta_second <= 0.0:
+                score += 30
+                flags.append(
+                    RiskFlag(
+                        category="Hedge Ratio Drift",
+                        severity="HIGH",
+                        title=(
+                            f"Non-positive recent hedge ratio "
+                            f"({beta_first:.2f} → {beta_second:.2f})"
+                        ),
+                        detail=(
+                            "In the second half of training, the two stocks stopped moving in "
+                            "the same direction (beta <= 0) — not a valid substitute hedge."
+                        ),
+                    )
                 )
-            )
+            elif rel_drift >= 0.35:
+                score += 30
+                flags.append(
+                    RiskFlag(
+                        category="Hedge Ratio Drift",
+                        severity="HIGH",
+                        title=f"Unstable hedge ratio ({beta_first:.2f} → {beta_second:.2f})",
+                        detail=(
+                            f"Beta shifted by {rel_drift:.0%} between the first and second half "
+                            "of training. A drifting hedge ratio can fail to neutralize swings."
+                        ),
+                    )
+                )
+            elif rel_drift >= 0.20:
+                score += 15
+                flags.append(
+                    RiskFlag(
+                        category="Hedge Ratio Drift",
+                        severity="MEDIUM",
+                        title=f"Moderate hedge ratio drift ({beta_first:.2f} → {beta_second:.2f})",
+                        detail=(
+                            f"Beta changed by {rel_drift:.0%} across training; monitor for "
+                            "volatility regime shifts between the two legs."
+                        ),
+                    )
+                )
 
     # --- Quantitative Check 2: Recent Regime Decay (most recent half of training) ---
     if mid >= 60:
-        _, recent_pval, _ = coint(y.iloc[mid:], x.iloc[mid:])
-        if recent_pval >= 0.20:
+        y_rec, x_rec = y.iloc[mid:], x.iloc[mid:]
+        if float(y_rec.std(ddof=1)) <= 1e-12 or float(x_rec.std(ddof=1)) <= 1e-12:
             score += 25
             flags.append(
                 RiskFlag(
                     category="Recent Regime Decay",
                     severity="HIGH",
-                    title=f"Leash weakened recently (recent p = {recent_pval:.2f})",
-                    detail=(
-                        "Even if the full multi-year window looked tied together, the more recent "
-                        "half of training shows weak mean reversion — it may already be decoupling."
-                    ),
+                    title="Recent half contains a frozen/constant price leg",
+                    detail="Cannot verify recent cointegration when one leg stopped moving.",
                 )
             )
-        elif recent_pval >= 0.10:
-            score += 12
-            flags.append(
-                RiskFlag(
-                    category="Recent Regime Decay",
-                    severity="MEDIUM",
-                    title=f"Borderline recent cointegration (recent p = {recent_pval:.2f})",
-                    detail="Mean reversion was weaker in the second half of training than earlier.",
+        else:
+            rec_beta, rec_alpha = np.polyfit(x_rec.to_numpy(), y_rec.to_numpy(), 1)
+            rec_resid = y_rec - (rec_alpha + rec_beta * x_rec)
+            if float(rec_resid.std(ddof=1)) <= 1e-12:
+                recent_pval = 1.0
+            else:
+                try:
+                    _, recent_pval_raw, _ = coint(y_rec, x_rec)
+                    recent_pval = float(recent_pval_raw)
+                except ValueError:
+                    recent_pval = 1.0
+
+            if not np.isfinite(recent_pval) or recent_pval >= 0.20:
+                score += 25
+                p_txt = "nan" if not np.isfinite(recent_pval) else f"{recent_pval:.2f}"
+                flags.append(
+                    RiskFlag(
+                        category="Recent Regime Decay",
+                        severity="HIGH",
+                        title=f"Leash weakened recently (recent p = {p_txt})",
+                        detail=(
+                            "Even if the full multi-year window looked tied together, the more "
+                            "recent half of training shows weak mean reversion — it may already "
+                            "be decoupling."
+                        ),
+                    )
                 )
-            )
+            elif recent_pval >= 0.10:
+                score += 12
+                flags.append(
+                    RiskFlag(
+                        category="Recent Regime Decay",
+                        severity="MEDIUM",
+                        title=f"Borderline recent cointegration (recent p = {recent_pval:.2f})",
+                        detail=(
+                            "Mean reversion was weaker in the second half of training than earlier."
+                        ),
+                    )
+                )
 
     # --- Quantitative Check 3: Fat-Tail / Single-Day Spread Shock Risk ---
     spread_changes = spread.diff().dropna()
@@ -557,20 +669,25 @@ def assess_outlier_risks(
         )
         llm_out = _call_llm_json(prompt, provider=llm_provider, api_key=resolved_key)
         if isinstance(llm_out, dict) and isinstance(llm_out.get("risks"), list):
-            agent_mode = f"Hybrid Risk Agent (Quant + {llm_provider.title()})"
+            added_llm = 0
             for item in llm_out["risks"][:2]:
-                if isinstance(item, dict) and item.get("title"):
-                    flags.append(
-                        RiskFlag(
-                            category="LLM Fundamental Note",
-                            severity="MEDIUM",
-                            title=str(item["title"]).strip(),
-                            detail=(
-                                f"{str(item.get('detail', '')).strip()} "
-                                "(LLM note — subject to model knowledge cutoff.)"
-                            ),
-                        )
+                if not isinstance(item, dict):
+                    continue
+                title_txt = _clean_text(item.get("title"))
+                if not title_txt:
+                    continue
+                detail_txt = _clean_text(item.get("detail"), "Monitor structural divergence risk.")
+                flags.append(
+                    RiskFlag(
+                        category="LLM Fundamental Note",
+                        severity="MEDIUM",
+                        title=title_txt,
+                        detail=f"{detail_txt} (LLM note — subject to model knowledge cutoff.)",
                     )
+                )
+                added_llm += 1
+            if added_llm > 0:
+                agent_mode = f"Hybrid Risk Agent (Quant + {llm_provider.title()})"
 
     score = min(score, 100)
     if score >= 45:

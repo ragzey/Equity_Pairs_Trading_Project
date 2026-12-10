@@ -62,8 +62,9 @@ def plot_pair_signals(result: dict[str, object], config: BacktestConfig) -> go.F
     ):
         fig.add_hline(y=level, line_color=color, line_dash=dash, line_width=1, row=2, col=1)
 
-    long_entries = daily.loc[daily["signal_event"] == "ENTER_LONG"]
-    short_entries = daily.loc[daily["signal_event"] == "ENTER_SHORT"]
+    exec_entries = daily.iloc[:-1] if len(daily) > 1 else daily.iloc[0:0]
+    long_entries = exec_entries.loc[exec_entries["signal_event"] == "ENTER_LONG"]
+    short_entries = exec_entries.loc[exec_entries["signal_event"] == "ENTER_SHORT"]
     exits = daily.loc[daily["signal_event"].str.startswith("EXIT_")]
 
     fig.add_trace(
@@ -181,8 +182,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Train : {train.index.min().date()} -> {train.index.max().date()} ({len(train)} days)")
     print(f"Test  : {test.index.min().date()} -> {test.index.max().date()} ({len(test)} days)\n")
 
-    # Agent 1: Pair Discovery suggestions strictly on training data
-    suggestions = discover_candidate_pairs(train, max_suggestions=5)
+    screened = screen_pairs(train)
+    if screened.empty:
+        print("Not enough training history to screen any pairs (need >= 60 trading days).")
+        return 0
+
+    # Agent 1: Pair Discovery suggestions strictly on training data (reuse screened_df!)
+    suggestions = discover_candidate_pairs(train, screened_df=screened, max_suggestions=5)
     print("=== AGENT 1: PAIR DISCOVERY SUGGESTIONS (TRAIN DATA ONLY) ===")
     for s in suggestions:
         tag = "PASS" if s.preview_passed else "WATCH"
@@ -191,7 +197,6 @@ def main(argv: list[str] | None = None) -> int:
             f"p={s.preview_pvalue:.4f}, beta={s.preview_beta:.2f} — {s.thesis}"
         )
 
-    screened = screen_pairs(train)
     cols = ["pair", "sector", "return_corr", "hedge_ratio", "eg_pvalue", "half_life_days", "reason"]
     n_pass = int(screened["passed"].sum())
     print(f"\n=== STEP 1: TOP 10 SCREENED PAIRS ({n_pass}/{len(screened)} PASSED) ===")
@@ -213,16 +218,17 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path("outputs")
     out_dir.mkdir(exist_ok=True)
 
-    evaluated: list[tuple[float, object, dict[str, object]]] = []
+    evaluated: list[tuple[float, float, object, dict[str, object]]] = []
     for _, row in passing.iterrows():
         risk = assess_outlier_risks(train, row)
         result = backtest_pair(test, row, cfg)
         net_ret = float(result["metrics"]["total_net_return"])
-        evaluated.append((net_ret, risk, result))
+        net_sharpe = float(result["metrics"]["net_sharpe"])
+        evaluated.append((net_ret, net_sharpe, risk, result))
 
-    evaluated.sort(key=lambda item: item[0], reverse=True)
+    evaluated.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    for rank_idx, (_, risk, result) in enumerate(evaluated, start=1):
+    for rank_idx, (_, _, risk, result) in enumerate(evaluated, start=1):
         m = result["metrics"]
         print(
             f"\n#{rank_idx} {result['pair']:8s} | Net: {m['total_net_return']:+.2%} "

@@ -88,53 +88,83 @@ def load_synthetic_prices(
     return prices.sort_index().dropna(how="all")
 
 
+def _ticker_covers_range(
+    series: pd.Series, start_ts: pd.Timestamp, end_ts: pd.Timestamp
+) -> bool:
+    """Check whether a cached ticker's non-null bars span [start_ts, end_ts] (7d holiday buffer)."""
+    valid = series.dropna()
+    if valid.empty:
+        return False
+    return bool(
+        valid.index.min() <= start_ts + timedelta(days=7)
+        and valid.index.max() >= end_ts - timedelta(days=7)
+    )
+
+
 def load_yahoo_prices(
     tickers: list[str] | None = None,
     start: str = "2020-01-01",
     end: str = "2025-12-31",
     cache_path: str | Path | None = "data/raw/yahoo_adj_close_2020_2025.csv",
 ) -> pd.DataFrame:
-    """Download daily Adjusted Close prices from Yahoo Finance with optional local CSV cache.
+    """Download daily Adjusted Close prices from Yahoo Finance with safe local CSV caching.
 
     Cached files live in `data/raw/` (gitignored) so raw Yahoo data is never committed to Git.
-    Automatically merges any newly requested tickers into the local cache if missing.
+    Whenever a ticker needs a wider date window than cached, its full span is re-downloaded on
+    a single split/dividend adjustment basis so Adj Close never splices across corporate actions.
     """
-    symbols = [s.strip().upper() for s in (tickers or ALL_TICKERS)]
-    cache = Path(cache_path) if cache_path is not None else None
-    cached: pd.DataFrame | None = None
+    raw_symbols = ALL_TICKERS if tickers is None else tickers
+    symbols = list(dict.fromkeys(s.strip().upper() for s in raw_symbols if str(s).strip()))
+    if not symbols:
+        raise ValueError("At least one non-empty ticker symbol must be provided.")
 
     start_ts = pd.Timestamp(start)
     end_ts = pd.Timestamp(end)
+    if start_ts > end_ts:
+        raise ValueError(f"start ({start}) must be <= end ({end}).")
+
+    cache = Path(cache_path) if cache_path is not None else None
+    cached: pd.DataFrame | None = None
 
     if cache is not None and cache.exists():
-        cached = pd.read_csv(cache, index_col=0, parse_dates=True).sort_index()
-        cached.index = pd.to_datetime(cached.index).tz_localize(None)
-        missing = [s for s in symbols if s not in cached.columns]
-        # Verify cached dates actually span the requested [start, end] window (with a 7-day
-        # buffer for weekends/holidays around Jan 1 and Dec 31).
-        covers_dates = (
-            not cached.empty
-            and cached.index.min() <= start_ts + pd.Timedelta(days=7)
-            and cached.index.max() >= end_ts - pd.Timedelta(days=7)
-        )
-        if not missing and covers_dates:
+        try:
+            loaded = pd.read_csv(cache, index_col=0, parse_dates=True).sort_index()
+            loaded.index = pd.to_datetime(loaded.index).tz_localize(None)
+            if not loaded.empty and len(loaded.columns) > 0:
+                cached = loaded
+        except (pd.errors.EmptyDataError, ValueError):
+            cached = None
+
+    if cached is not None:
+        needs_download = [
+            s
+            for s in symbols
+            if s not in cached.columns or not _ticker_covers_range(cached[s], start_ts, end_ts)
+        ]
+        if not needs_download:
             return cached.loc[start:end, symbols].dropna(how="all")
-        to_download = missing if covers_dates else symbols
+        # Download over the full union span for any refreshed ticker so its entire Adj Close
+        # series uses one consistent corporate-action basis (never splicing across splits!).
+        dl_start = min(start_ts, cached.index.min()).strftime("%Y-%m-%d")
+        dl_end_ts = max(end_ts, cached.index.max())
+        to_download = needs_download
     else:
+        dl_start = start_ts.strftime("%Y-%m-%d")
+        dl_end_ts = end_ts
         to_download = symbols
 
     import yfinance as yf  # Imported lazily so offline runs never require yfinance.
 
-    # yfinance `end` is exclusive; add 1 day so `end` (e.g. 2025-12-31) is included.
-    yf_end = (pd.Timestamp(end).date() + timedelta(days=1)).strftime("%Y-%m-%d")
+    # yfinance `end` is exclusive; add 1 day so `dl_end_ts` (e.g. 2025-12-31) is included.
+    yf_end = (dl_end_ts.date() + timedelta(days=1)).strftime("%Y-%m-%d")
     raw = yf.download(
         tickers=to_download,
-        start=start,
+        start=dl_start,
         end=yf_end,
         auto_adjust=False,
         progress=False,
     )
-    if raw.empty:
+    if raw is None or raw.empty:
         raise ValueError("Yahoo Finance returned no data. Check internet connection or dates.")
 
     adj_close = raw["Adj Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Adj Close"]]
@@ -145,9 +175,14 @@ def load_yahoo_prices(
 
     adj_close.index = pd.to_datetime(adj_close.index).tz_localize(None)
     adj_close = adj_close.sort_index().dropna(axis=1, how="all")
+    if adj_close.empty or len(adj_close.columns) == 0:
+        raise ValueError(f"Yahoo Finance returned only empty/NaN columns for {to_download}.")
 
     if cached is not None:
-        merged = cached.join(adj_close, how="outer").sort_index()
+        # Replace refreshed columns cleanly (no split/dividend splicing!) while keeping untouched
+        # cached tickers intact.
+        kept = cached.drop(columns=[c for c in adj_close.columns if c in cached.columns])
+        merged = kept.join(adj_close, how="outer").sort_index() if not kept.empty else adj_close
     else:
         merged = adj_close
 
@@ -156,6 +191,8 @@ def load_yahoo_prices(
         merged.to_csv(cache)
 
     valid_cols = [s for s in symbols if s in merged.columns]
+    if not valid_cols:
+        raise ValueError(f"No valid price columns available for requested tickers: {symbols}.")
     return merged.loc[start:end, valid_cols].dropna(how="all")
 
 
@@ -172,6 +209,8 @@ def split_train_test(
         train = prices.loc[prices.index <= cutoff].copy()
         test = prices.loc[prices.index > cutoff].copy()
     else:
+        if not (0.0 < train_ratio < 1.0):
+            raise ValueError("train_ratio must be strictly between 0 and 1.")
         cut_idx = int(len(prices) * train_ratio)
         train = prices.iloc[:cut_idx].copy()
         test = prices.iloc[cut_idx:].copy()

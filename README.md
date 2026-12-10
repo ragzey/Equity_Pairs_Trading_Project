@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
-![Tests](https://img.shields.io/badge/Tests-9%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-21%20passing-brightgreen)
 
 A clean, readable Python proof of concept that screens same-sector U.S. stock pairs for **cointegration** on past training years (`2020–2024`), uses two research agents (**Pair Discovery** + **Outlier Risk**) to suggest pairs and flag break risks, and paper-trades them on an unseen 1-year test period (`2025`) after trading and short-borrowing fees.
 
@@ -76,7 +76,7 @@ Even more practically, look at a 3-day example if you tried to trade off **today
 
 - Single-day returns **forget yesterday's gap** (on a quiet Tuesday, `ret_A - ret_B = 0%` even though A is still 4% behind B and you made \$0!).
 - **Log prices** (`np.log(price)`) are literally the **running total** of all past daily log returns ($\ln P_t = \ln P_0 + r_1 + r_2 + \dots + r_t$). They put both stocks on a **percentage scale** AND remember the full cumulative gap.
-- *Seen in our real Yahoo Finance run:* `JPM/BAC` had **93.4% daily return correlation**, yet **failed cointegration (`p = 0.434`)** because their cumulative price gap drifted apart over time.
+- *Seen in our real Yahoo Finance run (`2020–2024`):* `JPM/BAC` had **89.4% daily return correlation**, yet **failed cointegration (`p = 0.967`, half-life `681.8d`)** because their cumulative price gap drifted apart over time.
 
 ---
 
@@ -84,7 +84,7 @@ Even more practically, look at a 3-day example if you tried to trade off **today
 
 If we only kept pairs where $\beta = 1$, we would throw away great same-sector pairs simply because one company is more volatile ("amplified") than the other!
 
-Take **Chevron (`CVX`)** vs. **ConocoPhillips (`COP`)** (which had $\beta \approx 0.54$ in our real 2018–2021 run):
+Take **Chevron (`CVX`)** vs. **ConocoPhillips (`COP`)** (which had $\beta \approx 0.65$ in our real `2020–2024` run; imagine $\beta = 0.50$ for clean mental math):
 - When oil jumps, **ConocoPhillips (`COP`, wilder)** might move **+20%**, while **Chevron (`CVX`, calmer)** moves **+10%** (half as much → $\beta = 0.50$).
 - If you wrongly put equal dollars (+\$100 `CVX`, -\$100 `COP`), an oil rally gives `+$10 - $20 = -$10` — you aren't hedged!
 - Instead, put **more money in the calmer stock** and **half as much in the wilder stock** (+\$100 `CVX`, -\$50 `COP`):
@@ -146,7 +146,7 @@ $$z_t = \frac{\text{spread}_t - \mu_{\text{train}}}{\sigma_{\text{train}}}$$
 | **Enter Short Spread (`-1`)** | $+2.0 \le z_t < +3.5$ (while flat) | Short Stock A, Buy Stock B |
 | **Enter Long Spread (`+1`)** | $-3.5 < z_t \le -2.0$ (while flat) | Buy Stock A, Short Stock B |
 | **Take Profit (`0`)** | $\lvert z_t \rvert \le 0.5$ (in trade) | Close both legs (`EXIT_MEAN_REVERSION`) |
-| **Stop-Loss (`0`)** | $\lvert z_t \rvert \ge 3.5$ (in trade) | Close both legs (`EXIT_STOP_LOSS`) & **stay flat until $\lvert z_t \rvert \le 0.5$** |
+| **Stop-Loss & Reset (`0`)** | Adverse $\lvert z_t \rvert \ge 3.5$ (in trade) | Close both legs (`EXIT_STOP_LOSS`); after **any** $\lvert z_t \rvert \ge 3.5$ dislocation (adverse stop or extreme profitable overshoot), **stay flat until $\lvert z_t \rvert \le 0.5$** |
 | **Time-Stop (`0`)** | Held `>= 30` days | Close both legs (`EXIT_MAX_HOLDING`) |
 
 ### Step 5: No-Cheating Lag, Beta Sizing & Real-World Fees
@@ -170,10 +170,10 @@ The bundled synthetic dataset includes 3 built-in test cases with known ground t
 | Pair | Built-In Ground Truth | Return Corr | Hedge $\beta$ | EG p-value | Half-Life | Screen | OOS Gross | OOS Net | Net Sharpe | Max DD | Trades |
 |---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
 | `JPM/BAC` | Truly cointegrated (~15d HL + 2:1 split) | 0.666 | 0.7356 | 0.0481 | 18.3d | **PASS** | +20.07% | **+19.24%** | 2.12 | -2.31% | 6 (100% win) |
-| `XOM/CVX` | Cointegrated in train, breaks in test | 0.820 | 0.8862 | 0.0229 | 15.7d | **PASS** | +3.87% | **+3.54%** | 0.78 | -3.37% | 3 (67% win) |
+| `XOM/CVX` | Cointegrated in train, breaks in test | 0.820 | 0.8862 | 0.0229 | 15.7d | **PASS** | +3.87% | **+3.54%** | 0.78 | -3.36% | 3 (67% win) |
 | `KO/PEP` | Correlated random walks (NO leash) | 0.562 | 0.7826 | 0.3819 | 40.1d | **FAIL** | — | — | — | — | Rejected upfront |
 
-*Real bug caught & fixed during testing:* Before adding the stop-loss reset guard (`waiting_for_reset`), `XOM/CVX` stopped out on the regime break and immediately re-entered the next day while `z` was still below `-3.5`, causing **47 whipsaw trades** (`-1.92%` net, `-14.21%` max drawdown). Requiring `|z| <= 0.5` before re-entering cut it to **3 clean trades** (`+3.54%` net, `-3.37%` max drawdown).
+*Real bug caught & fixed during testing:* Before adding the stop-loss reset guard (`waiting_for_reset`), `XOM/CVX` stopped out on the regime break and immediately re-entered the next day while `z` was still below `-3.5`, causing **47 whipsaw trades** (`-1.92%` net, `-14.21%` max drawdown). Requiring `|z| <= 0.5` before re-entering cut it to **3 clean trades** (`+3.54%` net, `-3.36%` max drawdown).
 
 ### B. Real U.S. Equities Run (`python run_demo.py --source yahoo`)
 24 large-cap stocks across Banks, Energy, and Consumer Staples (**84 same-sector pairs**)  
@@ -211,8 +211,8 @@ Equity_Pairs_Trading_Project/
 ├── run_demo.py         # One-command CLI runner printing agent suggestions, risk checks, metrics & HTML charts
 ├── app.py              # Clean single-screen Streamlit GUI (Pairs Trading Explorer)
 ├── tests/
-│   ├── test_poc.py     # 5 core quant tests (ground truth, zero leakage, t+1 lag, exact fees, no whipsaw)
-│   └── test_agents.py  # 3 agent tests (3-industry bounds, shock/drift detection, zero test-period leakage)
+│   ├── test_poc.py     # 15 core & regression tests (cache safety, screening, lag, exact fees, exits)
+│   └── test_agents.py  # 6 agent tests (3-industry bounds, focus matching, shocks/drift, LLM auth, zero leakage)
 ├── data/sample/
 │   └── synthetic_daily_bars.csv  # Small offline demo dataset (no API key needed)
 ├── pyproject.toml      # Dependencies, pytest, and ruff configuration
@@ -222,15 +222,16 @@ Equity_Pairs_Trading_Project/
 ```
 
 ### How Each Module Connects
-1. **`src/pairs_poc/data.py`** — Defines the 12-stock universe across 3 sectors (`18` same-sector pairs), loads a clean `(date × ticker)` Adjusted Close panel (already split- and dividend-adjusted), and cuts it chronologically into `(train, test)`.
-2. **`src/pairs_poc/screener.py`** — Loops through same-sector pairs on `train` only, fits `beta, alpha = np.polyfit(log_b, log_a, 1)`, runs `coint(log_a, log_b)`, estimates `half_life`, computes `return_corr` for comparison, and freezes `spread_mean` and `spread_std`.
-3. **`src/pairs_poc/backtest.py`** — Applies the frozen parameters to `test`, runs the Z-score state machine (with stop-loss reset guard), shifts target positions by 1 day (`held_pos = target_pos.shift(1)`), scales leg weights by `1 / (1 + |beta|)` and `-beta / (1 + |beta|)`, deducts `tx_fee` + `borrow_fee`, and builds the trade log & risk metrics.
-4. **`tests/test_poc.py`** — 5 focused tests verifying:
-   - Real cointegrated pair passes (`JPM/BAC`) while correlated random-walk trap fails (`KO/PEP`).
-   - Corrupting future test prices by `50×` leaves training screening output identical (zero leakage).
+1. **`src/pairs_poc/data.py`** — Defines the 24-stock universe across 3 sectors (`84` same-sector pairs), loads a clean `(date × ticker)` Adjusted Close panel (already split- and dividend-adjusted, replacing full ticker spans cleanly when extending the cache), and cuts it chronologically into `(train, test)`.
+2. **`src/pairs_poc/screener.py`** — Loops through same-sector pairs on `train` only, fits `beta, alpha = np.polyfit(log_b, log_a, 1)`, runs `coint(log_a, log_b)`, estimates `half_life`, computes `return_corr` for comparison, rejects constant/degenerate price series, and freezes `spread_mean` and `spread_std`.
+3. **`src/pairs_poc/backtest.py`** — Applies the frozen parameters to `test`, runs the Z-score state machine (with stop-loss & extreme-overshoot reset guard), shifts target positions by 1 day (`held_pos = target_pos.shift(1)`), scales daily-rebalanced leg weights by `1 / (1 + |beta|)` and `-beta / (1 + |beta|)`, deducts `tx_fee` + `borrow_fee` (including last-day exits), and builds the trade log & risk metrics.
+4. **`src/pairs_poc/agents.py`** — Runs Agent 1 (Pair Discovery across Banks, Energy, and Consumer Staples) and Agent 2 (Outlier Risk checks for hedge-ratio drift, recent regime decay, `4σ+` jumps, stretched starts, and sub-industry mismatch) strictly on training data, with optional Gemini (`gemini-2.5-flash`) / OpenAI augmentation.
+5. **`tests/test_poc.py` & `tests/test_agents.py`** — 21 automated tests verifying:
+   - Real cointegrated pair passes (`JPM/BAC`) while correlated random-walk trap (`KO/PEP`) and constant/collinear legs fail cleanly.
+   - Corrupting future test prices by `50×` leaves training screening and risk reports identical (zero leakage).
    - A sudden jump on Day 5 triggers `ENTER_SHORT` at Day 5 close while `held_pos[5] == 0` and `gross_return[5] == 0` (no same-day cheating).
-   - `net_return == gross_return - tx_fee - borrow_fee` to machine precision every day.
-   - Hitting a stop-loss stays flat until the spread resets inside `±0.5` (no whipsaw).
+   - `net_return == gross_return - tx_fee - borrow_fee` every day, last-day exits charge closing fees, per-trade `equity_change` sums exactly to total net gain, and `win_rate` uses unrounded profit.
+   - Stop-loss and extreme profitable overshoots stay flat until the spread resets inside `±0.5`, Yahoo cache refreshes avoid corporate-action splicing, and Gemini Live LLM uses `gemini-2.5-flash` with header authentication.
 
 ---
 
@@ -257,7 +258,7 @@ ruff check src tests run_demo.py app.py
 # 4. Run the offline synthetic demo (prints tables + saves interactive HTML charts in outputs/)
 python run_demo.py --source synthetic
 
-# 5. Run on real Yahoo Finance data (2018-2024, cached locally in gitignored data/raw/)
+# 5. Run on real Yahoo Finance data (2020-2025, cached locally in gitignored data/raw/)
 python run_demo.py --source yahoo
 
 # 6. Launch the interactive Streamlit explorer

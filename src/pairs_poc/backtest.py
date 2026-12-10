@@ -27,6 +27,27 @@ class BacktestConfig:
     one_way_fee_bps: float = 5.0       # 0.05% per leg whenever we enter or exit
     annual_borrow_bps: float = 50.0    # 0.50%/year short-borrow fee on short notional
 
+    def __post_init__(self) -> None:
+        float_fields = (
+            self.entry_z,
+            self.exit_z,
+            self.stop_loss_z,
+            self.one_way_fee_bps,
+            self.annual_borrow_bps,
+        )
+        if not all(np.isfinite(val) for val in float_fields):
+            raise ValueError("All numeric BacktestConfig parameters must be finite.")
+        if not (0.0 <= self.exit_z < self.entry_z < self.stop_loss_z):
+            raise ValueError("Thresholds must satisfy 0 <= exit_z < entry_z < stop_loss_z.")
+        if (
+            isinstance(self.max_holding_days, bool)
+            or not isinstance(self.max_holding_days, int)
+            or self.max_holding_days < 1
+        ):
+            raise ValueError("max_holding_days must be an integer >= 1.")
+        if self.one_way_fee_bps < 0 or self.annual_borrow_bps < 0:
+            raise ValueError("Fee assumptions must be non-negative.")
+
 
 def _generate_target_positions(
     zscore: pd.Series, config: BacktestConfig
@@ -37,7 +58,7 @@ def _generate_target_positions(
 
     current_pos = 0.0
     days_held = 0
-    # After a stop-loss, wait until the spread returns inside exit_z before re-entering
+    # After a stop-loss (or extreme overshoot), wait until |z| <= exit_z before re-entering
     # so we don't repeatedly jump back into a broken pair ("stop-loss whipsaw").
     waiting_for_reset = False
 
@@ -66,18 +87,25 @@ def _generate_target_positions(
             hit_reversion = (current_pos == 1.0 and z >= -config.exit_z) or (
                 current_pos == -1.0 and z <= config.exit_z
             )
-            hit_stop = abs(z) >= config.stop_loss_z
+            # Adverse stop-loss fires when the spread widens further against our position.
+            hit_adverse_stop = (current_pos == 1.0 and z <= -config.stop_loss_z) or (
+                current_pos == -1.0 and z >= config.stop_loss_z
+            )
             hit_time = days_held >= config.max_holding_days
 
-            if hit_reversion:
-                current_pos = 0.0
-                days_held = 0
-                events[i] = "EXIT_MEAN_REVERSION"
-            elif hit_stop:
+            if hit_adverse_stop:
                 current_pos = 0.0
                 days_held = 0
                 waiting_for_reset = True
                 events[i] = "EXIT_STOP_LOSS"
+            elif hit_reversion:
+                current_pos = 0.0
+                days_held = 0
+                # If a shock blew straight through zero past stop_loss_z on the opposite side,
+                # still wait for the dislocation to calm down before taking a fresh entry.
+                if abs(z) >= config.stop_loss_z:
+                    waiting_for_reset = True
+                events[i] = "EXIT_MEAN_REVERSION"
             elif hit_time:
                 current_pos = 0.0
                 days_held = 0
@@ -139,6 +167,8 @@ def _extract_trade_log(daily: pd.DataFrame) -> pd.DataFrame:
         curr_pos = pos_vals[-1]
         eq_before = float(daily["net_equity"].iloc[start_idx - 1]) if start_idx > 0 else 1.0
         eq_after = float(daily["net_equity"].iloc[-1])
+        last_event = str(daily["signal_event"].iloc[-1])
+        exit_reason = last_event if last_event.startswith("EXIT_") else "TEST_WINDOW_END"
         trades.append(
             {
                 "direction": "LONG_SPREAD" if curr_pos > 0 else "SHORT_SPREAD",
@@ -150,7 +180,7 @@ def _extract_trade_log(daily: pd.DataFrame) -> pd.DataFrame:
                 "gross_return": round(float((1.0 + window["gross_return"]).prod() - 1.0), 4),
                 "net_return": round(float((1.0 + window["net_return"]).prod() - 1.0), 4),
                 "equity_change": eq_after - eq_before,
-                "exit_reason": "TEST_WINDOW_END",
+                "exit_reason": exit_reason,
             }
         )
 
@@ -163,6 +193,8 @@ def _compute_metrics(daily: pd.DataFrame, trades: pd.DataFrame) -> dict[str, flo
     net_eq = (1.0 + daily["net_return"]).cumprod()
 
     def _sharpe(rets: pd.Series) -> float:
+        if len(rets) <= 1:
+            return 0.0
         std = float(rets.std(ddof=1))
         return float((rets.mean() / std) * np.sqrt(252.0)) if std > 1e-12 else 0.0
 
@@ -170,13 +202,17 @@ def _compute_metrics(daily: pd.DataFrame, trades: pd.DataFrame) -> dict[str, flo
     drawdown = (net_eq / running_max) - 1.0
 
     n_trades = len(trades)
-    win_rate = float((trades["net_return"] > 0).mean()) if n_trades > 0 else 0.0
+    # Use unrounded equity_change so tiny positive profits are never misclassified as losses.
+    win_rate = float((trades["equity_change"] > 0).mean()) if n_trades > 0 else 0.0
     avg_hold = float(trades["holding_days"].mean()) if n_trades > 0 else 0.0
+    ann_vol = (
+        float(daily["net_return"].std(ddof=1) * np.sqrt(252.0)) if len(daily) > 1 else 0.0
+    )
 
     return {
-        "total_gross_return": round(float(gross_eq.iloc[-1] - 1.0), 4),
-        "total_net_return": round(float(net_eq.iloc[-1] - 1.0), 4),
-        "annual_net_vol": round(float(daily["net_return"].std(ddof=1) * np.sqrt(252.0)), 4),
+        "total_gross_return": float(gross_eq.iloc[-1] - 1.0),
+        "total_net_return": float(net_eq.iloc[-1] - 1.0),
+        "annual_net_vol": round(ann_vol, 4),
         "gross_sharpe": round(_sharpe(daily["gross_return"]), 3),
         "net_sharpe": round(_sharpe(daily["net_return"]), 3),
         "max_drawdown": round(float(drawdown.min()), 4),
@@ -202,12 +238,19 @@ def backtest_pair(
     spread_mean = float(pair_row["spread_mean"])
     spread_std = float(pair_row["spread_std"])
 
+    if not all(np.isfinite(v) for v in (alpha, beta, spread_mean, spread_std)):
+        raise ValueError("All frozen training parameters (alpha, beta, mean, std) must be finite.")
     if spread_std <= 0:
         raise ValueError("spread_std must be strictly positive.")
 
-    df = test_prices[[stock_a, stock_b]].dropna().copy()
+    df = test_prices[[stock_a, stock_b]].dropna().sort_index().copy()
     if df.empty:
         raise ValueError(f"No overlapping test-period prices available for {stock_a}/{stock_b}.")
+    vals = df.to_numpy(dtype=float)
+    if not (np.isfinite(vals).all() and (vals > 0).all()):
+        raise ValueError(
+            f"Non-finite or non-positive prices found for {stock_a}/{stock_b} in test_prices."
+        )
     log_a = np.log(df[stock_a])
     log_b = np.log(df[stock_b])
 
@@ -231,6 +274,11 @@ def backtest_pair(
 
     # 5) Explicit trading fees (on weight changes) and daily short-borrow fee (on short leg)
     turnover = w_a.diff().abs().fillna(w_a.abs()) + w_b.diff().abs().fillna(w_b.abs())
+    # If an active trade triggers an EXIT_* on the final bar, charge its closing turnover fee.
+    if held_pos.iloc[-1] != 0.0 and str(signal_event.iloc[-1]).startswith("EXIT_"):
+        closing_turnover = abs(float(w_a.iloc[-1])) + abs(float(w_b.iloc[-1]))
+        turnover.iloc[-1] = float(turnover.iloc[-1]) + closing_turnover
+
     tx_fee = turnover * (cfg.one_way_fee_bps / 10_000.0)
 
     short_notional = np.maximum(-w_a, 0.0) + np.maximum(-w_b, 0.0)
